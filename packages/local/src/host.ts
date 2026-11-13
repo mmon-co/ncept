@@ -91,6 +91,10 @@ export type SessionIntent =
 export class SessionEntryRefused extends Error {
   override readonly name = "SessionEntryRefused";
 }
+/** pi loads extensions with separate module caches, so constructor identity is not shared. */
+export function isSessionEntryRefused(error: unknown): error is SessionEntryRefused {
+  return error instanceof Error && error.name === "SessionEntryRefused";
+}
 export interface Host {
   readonly profile: ProfileDirectory;
   readonly sessions: {

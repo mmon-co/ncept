@@ -10,7 +10,7 @@ import {
   type BeginSession,
   type OpenSession,
 } from "@mmon-co/ncept-pi/events";
-import { SessionEntryRefused } from "@mmon-co/ncept-local";
+import { isSessionEntryRefused } from "@mmon-co/ncept-local";
 import { entrySchema } from "./entries";
 
 function isHandoff(value: unknown): value is OpenSession {
@@ -88,7 +88,7 @@ export default function nceptBb(pi: ExtensionAPI) {
         await begin();
       } catch (error) {
         refusal = "Could not start this learning Session: " + (error instanceof Error ? error.message : String(error));
-        if (error instanceof SessionEntryRefused) pi.appendEntry("ncept.entry-refused", refusal);
+        if (isSessionEntryRefused(error)) pi.appendEntry("ncept.entry-refused", refusal);
         return;
       }
       await associate(ctx);
