@@ -1,6 +1,5 @@
 import {
-  notebookBundleForRevision,
-  notebookSelection,
+  bundleForRevision,
   candidateRevision,
   effectiveObservations,
   isObservation,
@@ -36,8 +35,6 @@ export interface LocalSession extends HostSession {
   readonly surface: SurfaceId;
   readonly about: readonly NodeId[];
   readonly closed: boolean;
-  /** Identifies a pending close; resuming the Session clears it. */
-  readonly closing?: string;
   readonly mission?: string;
   readonly parent?: string;
 }
@@ -78,7 +75,6 @@ export function sessionStates(profile: ValidatedProfile): readonly LocalSession[
         surface: session.surface,
         mode: session.mode,
         closed: session.closed,
-        ...(typeof session.closing === "string" ? { closing: session.closing } : {}),
         about: nodeIds(session.about),
         ...(session.entry === undefined ? {} : { entry: modeEntry(session.entry) }),
         ...(typeof session.mission === "string" ? { mission: session.mission } : {}),
@@ -157,9 +153,9 @@ export class Runtime<S> {
           if (!isContentDigest(digest)) throw new Error("Invalid revision filename");
           contents.set(digest, JSON.parse(new TextDecoder().decode(bytes)));
         }
-      bundle = notebookBundleForRevision(ref, contents);
+      bundle = bundleForRevision(ref, contents);
     }
-    const graph = resolvePatchBundle(bundle, new Set(["local"]), notebookSelection(bundle));
+    const graph = resolvePatchBundle(bundle, new Set(["local"]));
     const now = new Date().toISOString();
     const observations = this.observations(profile, now);
     return {
@@ -193,11 +189,7 @@ export class Runtime<S> {
         learnerDay: learnerDayAt(observation.at, this.timezone),
         ...(object(observation.payload) && object(observation.payload.material)
           ? {
-              materialPresent: resolvePatchBundle(
-                profile.patches,
-                undefined,
-                notebookSelection(profile.patches),
-              ).materials.some(
+              materialPresent: resolvePatchBundle(profile.patches).materials.some(
                 (material) =>
                   object(observation.payload) &&
                   object(observation.payload.material) &&
@@ -359,8 +351,8 @@ export class Runtime<S> {
     const revision = candidateRevision(view.graph.terminal.identity, content);
     const contents = new Map(view.bundle.revisions.map((revision) => [revision.ref.digest, revisionContent(revision)]));
     contents.set(revision.ref.digest, content);
-    const bundle = notebookBundleForRevision(revision.ref, contents);
-    const graph = resolvePatchBundle(bundle, new Set(["local"]), notebookSelection(bundle));
+    const bundle = bundleForRevision(revision.ref, contents);
+    const graph = resolvePatchBundle(bundle, new Set(["local"]));
     const profile = {
       ...view.profile,
       patches: bundle,

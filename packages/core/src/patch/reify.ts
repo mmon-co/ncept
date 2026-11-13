@@ -16,7 +16,6 @@ import type {
   ReificationTarget,
   SelectedGraph,
   SemanticOperation,
-  TaggedSet,
 } from "./model.js";
 
 /**
@@ -35,8 +34,7 @@ interface Inheritance {
   readonly bases: readonly ExactPatchRef[];
   readonly closure: ReadonlyMap<string, PatchRevision>;
   readonly masks: readonly ExactContributionMask[];
-  readonly definedTags: ReadonlyMap<string, readonly TaggedSet[]>;
-  readonly generatedTags: ReadonlySet<string>;
+  readonly definedTags: ReadonlySet<string>;
 }
 
 function requireRevision(bundle: ClosedPatchBundle, ref: ExactPatchRef): PatchRevision {
@@ -94,17 +92,14 @@ function inheritance(view: SelectedGraph, retained: RetainedBases): Inheritance 
 
   const selectedSets = new Map<MetadataSetId, MetadataSet>(view.metadataSets.map((set) => [set.id, set]));
   const masks: ExactContributionMask[] = [];
-  const definedTags = new Map<string, TaggedSet[]>();
-  const generatedTags = new Set<string>();
+  const definedTags = new Set<string>();
   for (const revision of closure.values()) {
     const source = revision.ref;
     for (const label of discoveryTags(revision.metadata.properties))
-      generatedTags.add(`patch:${source.identity}:${label}`);
+      definedTags.add(`patch:${source.identity}:${label}`);
     revision.delta.operations.forEach((operation, operationIndex) => {
       if (operation.kind === "define-tag") {
-        const contributions = definedTags.get(operation.tag.name) ?? [];
-        contributions.push(operation.tag);
-        definedTags.set(operation.tag.name, contributions);
+        definedTags.add(operation.tag.name);
         return;
       }
       if (operation.kind === "mask-contribution") return;
@@ -159,7 +154,7 @@ function inheritance(view: SelectedGraph, retained: RetainedBases): Inheritance 
           masks.push({ source, operationIndex, entity, property });
     });
   }
-  return { bases, closure, masks, definedTags, generatedTags };
+  return { bases, closure, masks, definedTags };
 }
 
 /**
@@ -170,7 +165,7 @@ function inheritance(view: SelectedGraph, retained: RetainedBases): Inheritance 
 export function reifyView(view: SelectedGraph, target: ReificationTarget, retained?: RetainedBases): PatchContent {
   const inherited: Inheritance = retained
     ? inheritance(view, retained)
-    : { bases: [], closure: new Map(), masks: [], definedTags: new Map(), generatedTags: new Set() };
+    : { bases: [], closure: new Map(), masks: [], definedTags: new Set() };
   const masked = new Set(
     inherited.masks
       .filter((mask) => mask.property === undefined)
@@ -279,19 +274,12 @@ export function reifyView(view: SelectedGraph, target: ReificationTarget, retain
         (tag) =>
           (tag.authority === "patch" || referencedTags.has(tag.name)) &&
           (!generatedPatchTags.has(tag.name) || referencedTags.has(tag.name)) &&
-          !inherited.generatedTags.has(tag.name),
+          !inherited.definedTags.has(tag.name),
       )
-      .flatMap(({ name, nodes, edges, metadataSets }) => {
-        const supplied = inherited.definedTags.get(name) ?? [];
-        const tag = {
-          name,
-          nodes: nodes.filter((id) => !supplied.some((base) => base.nodes.includes(id))),
-          edges: edges.filter((id) => !supplied.some((base) => base.edges.includes(id))),
-          metadataSets: metadataSets.filter((id) => !supplied.some((base) => base.metadataSets.includes(id))),
-        };
-        if (supplied.length > 0 && !tag.nodes.length && !tag.edges.length && !tag.metadataSets.length) return [];
-        return [{ kind: "define-tag" as const, tag }];
-      }),
+      .map(({ name, nodes, edges, metadataSets }) => ({
+        kind: "define-tag" as const,
+        tag: { name, nodes, edges, metadataSets },
+      })),
   ];
 
   return {

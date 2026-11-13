@@ -564,13 +564,6 @@ function mergeMetadataProperties(
   return { properties, provenance };
 }
 
-/** Direct Notebook bindings select resolution without rewriting authored history. */
-export function notebookSelection(bundle: ClosedPatchBundle): ReadonlyMap<PatchId, ExactPatchRef> {
-  const terminal = bundle.revisions.find(({ ref }) => sameExactPatchRef(ref, bundle.terminal));
-  if (!terminal) throw new Error("Notebook terminal unavailable");
-  return new Map(terminal.bases.map((ref) => [ref.identity, ref]));
-}
-
 /** Resolve selected base identities at the host's chosen exact revisions. The bundle
  * must include each reached selection; authored revisions may remain as unused history. */
 export function resolvePatchBundle(
@@ -784,16 +777,17 @@ function resolveBundle(
   }
   materials.sort((a, b) => materialKey(a).localeCompare(materialKey(b)));
   for (const contribution of tagContributions) {
-    const existing = tags.get(contribution.name);
-    tags.set(contribution.name, {
-      name: contribution.name,
+    const tag: GraphTag = {
+      ...contribution,
       authority: "patch",
-      nodes: [...new Set([...(existing?.nodes ?? []), ...contribution.nodes])].filter((id) => nodes.has(id)).sort(),
-      edges: [...new Set([...(existing?.edges ?? []), ...contribution.edges])].filter((id) => edges.has(id)).sort(),
-      metadataSets: [...new Set([...(existing?.metadataSets ?? []), ...contribution.metadataSets])]
-        .filter((id) => metadataSets.has(id))
-        .sort(),
-    });
+      nodes: contribution.nodes.filter((id) => nodes.has(id)),
+      edges: contribution.edges.filter((id) => edges.has(id)),
+      metadataSets: contribution.metadataSets.filter((id) => metadataSets.has(id)),
+    };
+    const existing = tags.get(tag.name);
+    if (existing !== undefined && JSON.stringify(existing) !== JSON.stringify(tag))
+      throw new PatchCompileError("duplicate-entity", `conflicting tag '${tag.name}'`);
+    tags.set(tag.name, tag);
   }
   const orderedNodes = sorted(nodes.values());
   const orderedEdges = sorted(edges.values());

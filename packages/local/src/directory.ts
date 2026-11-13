@@ -137,8 +137,7 @@ export interface ProfileDirectory {
   readonly dir: string;
   read(): Promise<ValidatedProfile>;
   files(): Promise<ProfileFiles>;
-  /** A conditional append checks the current Profile while holding its write lock. */
-  appendLog(entries: readonly ProfileLogEntry[], accept?: (current: ValidatedProfile) => boolean): Promise<void>;
+  appendLog(entries: readonly ProfileLogEntry[]): Promise<void>;
   addRevision(identity: PatchId, content: PatchContent): Promise<ExactPatchRef>;
   setPersonal(ref: ExactPatchRef): Promise<void>;
   configure(options: InitOptions): Promise<void>;
@@ -209,10 +208,6 @@ export async function openProfile(
     const files = await filesAt(dir);
     const manifest = { ...parseManifest(files.get("profile.json")), ...change };
     files.set("profile.json", jsonBytes(manifest));
-    // A surface re-registered to another file (bb's edit-message rewinds onto a fresh pi session)
-    // leaves its previous transcript on disk, outside the exchange.
-    const kept = new Set(Object.values(manifest.sessions).map((filename) => "sessions/" + filename));
-    for (const path of files.keys()) if (path.startsWith("sessions/") && !kept.has(path)) files.delete(path);
     for (const filename of Object.values(manifest.sessions)) {
       const path = "sessions/" + filename;
       if (!files.has(path)) files.set(path, await regular(dir, path));
@@ -234,10 +229,9 @@ export async function openProfile(
     dir,
     read,
     files: () => filesAt(dir),
-    appendLog: (entries, accept) =>
+    appendLog: (entries) =>
       serial(async () => {
         const current = await read();
-        if (accept && !accept(current)) return;
         const bytes = logBytes(mergeProfileLogs(current.log, entries));
         const manifest = { ...current.manifest, log: attachmentDigest(bytes) };
         await immutable(dir, liveLogPath(manifest), bytes);

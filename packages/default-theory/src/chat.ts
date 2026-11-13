@@ -5,9 +5,6 @@ import {
   metadataSetsForEntity,
   NODE_CRITERION_PROPERTY,
   NODE_LABEL_PROPERTY,
-  PEDAGOGY_OPENING_PROPERTY,
-  PEDAGOGY_FIRST_MESSAGE_PROPERTY,
-  nodeCascadedProperty,
   type NodeId,
 } from "@mmon-co/ncept-core/patch";
 import type { Program } from "@mmon-co/ncept-core/observations";
@@ -18,7 +15,6 @@ import { isDefaultObservation, isMemory, memoryDefault, type DefaultState } from
 import { skillBody, skillResources, skillsForMode, tutorSystemPrompt } from "./skills.js";
 import { catalogToolsForMode } from "./catalog.js";
 import { evaluationContext, evaluateWatchedReply } from "./evaluation.js";
-import { lessonOpening, openingLanguage } from "./opening.js";
 const COMMON_CONCEPT_PATCH_PROPERTY = "app:common-concept";
 
 const RAISE_WHEN_PROPERTY = "pedagogy:raise-when";
@@ -82,17 +78,6 @@ function officialDocuments(ctx: ChatContext<DefaultState>): ProductDocument[] {
   });
 }
 
-function linkedDocuments(documents: readonly ProductDocument[], messages: readonly string[]): ProductDocument[] {
-  // A linked official title still counts as offered when the tutor mistypes its destination.
-  return documents.filter(({ documentId, label }) =>
-    messages.some(
-      (text) =>
-        text.includes(`${COMMON_CONCEPT_DOCUMENT_URL}${encodeURIComponent(documentId)}`) ||
-        text.replace(/\]\(\s+/g, "](").includes(`[${label}](${COMMON_CONCEPT_DOCUMENT_URL}`),
-    ),
-  );
-}
-
 /** Exclude Document links already carried by tutor text, in this conversation or a closed Session. */
 function recommendableAffordances(
   ctx: ChatContext<DefaultState>,
@@ -106,7 +91,6 @@ function recommendableAffordances(
         : [],
     ),
   ];
-  const offered = new Set(linkedDocuments(documents, told).map(({ node }) => node));
   return documents.flatMap((document) => {
     const state = ctx.state.nodes[document.node];
     const raiseWhen = metadataValue(ctx, document.node, RAISE_WHEN_PROPERTY);
@@ -116,7 +100,7 @@ function recommendableAffordances(
       state.featureUses.length !== 0 ||
       typeof raiseWhen !== "string" ||
       raiseWhen.trim() === "" ||
-      offered.has(document.node)
+      told.some((text) => text.includes(documentUrl))
     )
       return [];
     return [{ ...document, raiseWhen, documentUrl }];
@@ -158,38 +142,6 @@ function scopedMemory(ctx: ChatContext<DefaultState>): string {
     : text;
 }
 
-function tutorOpening(ctx: ChatContext<DefaultState>): string | undefined {
-  if (!ctx.opening) return undefined;
-  const entry = ctx.entry;
-  const nodes = entry?.kind === "lesson" ? entry.lesson.nodes : [];
-  const lesson =
-    entry?.kind === "lesson"
-      ? lessonOpening(
-          ctx.graph,
-          nodes,
-          ctx.missions?.find(({ id }) => id === entry.lesson.mission.id),
-        )
-      : undefined;
-  return [
-    "Initial tutor-led turn (host context, not learner speech). " +
-      (lesson?.instruction ?? "Begin this Session in its selected mode."),
-    openingLanguage(ctx.opening.latestLearnerMessage),
-    lesson === undefined ? undefined : "Lesson opening facts: " + JSON.stringify(lesson.facts),
-    nodes.length === 0
-      ? undefined
-      : "Authored Node openings (context for when each Node is reached; firstMessage is addressed to the learner): " +
-        JSON.stringify(
-          nodes.map((node) => ({
-            node,
-            firstAction: nodeCascadedProperty(ctx.graph, node, PEDAGOGY_OPENING_PROPERTY),
-            firstMessage: nodeCascadedProperty(ctx.graph, node, PEDAGOGY_FIRST_MESSAGE_PROPERTY),
-          })),
-        ),
-  ]
-    .filter(Boolean)
-    .join("\n");
-}
-
 function* setup(
   ctx: ChatContext<DefaultState>,
   mode?: "empty" | "charting" | "authoring" | "lesson",
@@ -197,17 +149,10 @@ function* setup(
   for (const node of ctx.about)
     if (!ctx.graph.nodes.some(({ id }) => id === node)) throw new Error(`Missing Node ${node}`);
   const prompt = tutorSystemPrompt(mode);
-  const offered = linkedDocuments(officialDocuments(ctx), ctx.tutorMessages ?? []);
   return {
     prompt,
     context: [
       ...evaluationContext(ctx),
-      tutorOpening(ctx),
-      ...(offered.length
-        ? [
-            `Application help already offered in this Session (once-only asides):\n${JSON.stringify(offered)}\nKeep subsequent replies on the learner's task unless they ask for more application help.`,
-          ]
-        : []),
       ctx.about.length
         ? `This Session is attached to ${ctx.about.join(", ")}. Current Node memory (other Sessions' spans and Records; use theory {name:'memory',input:{node}} for more):\n\n${scopedMemory(ctx) || "(none)"}`
         : "This Session is attached to no Nodes; name Nodes explicitly where a tool needs them.",
@@ -228,9 +173,7 @@ function* setup(
               })),
             })}`,
           ]),
-    ]
-      .filter(Boolean)
-      .join("\n\n"),
+    ].join("\n\n"),
     skills: chatSkills(mode),
     tools: catalogToolsForMode(mode ?? "lesson"),
   };

@@ -140,7 +140,7 @@ export function hostTools<S>(
       run: (raw) =>
         host.serial(async () => {
           const session = await host.current(opened);
-          if (session.closed || session.closing || session.mode !== opened.mode)
+          if (session.closed || session.mode !== opened.mode)
             throw new Error("Tool belongs to an inactive Session mode");
           const result = await run(args(raw), session);
           if (!object(result.content) || result.content.status !== "refused") {
@@ -526,9 +526,7 @@ export function hostTools<S>(
   if (metadataKeys.length) {
     mount(
       "edit_metadata",
-      "Edit this mode's authorized metadata keys on existing Nodes: " +
-        metadataKeys.join(", ") +
-        ". Material completion queries use the created Material's identity; local file-item attempts, including card recalls, have playground local.",
+      "Edit this mode's authorized metadata keys on existing Nodes: " + metadataKeys.join(", "),
       schema({ nodes: nodeList, properties: { type: "object" } }, ["nodes", "properties"]),
       async (raw, session) => {
         const attached = nodes(raw.nodes);

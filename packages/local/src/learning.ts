@@ -26,8 +26,6 @@ import {
   type Theory,
   type Tool,
 } from "@mmon-co/ncept-core";
-import { join } from "node:path";
-import { lock } from "proper-lockfile";
 import { openProfile } from "./directory.js";
 import { connectHub } from "./hub.js";
 import type {
@@ -41,6 +39,7 @@ import type {
   SessionOpening,
   SessionIntent,
 } from "./host.js";
+import { SessionEntryRefused } from "./host.js";
 import { checkedTimezone, learnerDayAt } from "./days.js";
 import {
   localPayload,
@@ -126,19 +125,11 @@ export async function openLearningReader<S>(profileDir: string, theories: readon
         projection,
         view.graph.nodes.map(({ id }) => id),
       );
-      const tagged = tagIndex(projection);
-      const dueReview = [...tagged("review:due")];
-      const frontier = tagged("frontier");
+      const dueReview = [...tagIndex(projection)("review:due")];
       const label = (id: NodeId) => stringProperty(view.graph, id, "display:label", id);
       return {
         missions: readMissions(view, true),
-        nodes: view.graph.nodes.map(({ id }) => ({
-          id,
-          label: label(id),
-          status: progress[id]?.status ?? "open",
-          frontier: frontier.has(id),
-        })),
-        edges: view.graph.edges.map(({ from, to }) => ({ from, to })),
+        nodes: view.graph.nodes.map(({ id }) => ({ id, label: label(id), status: progress[id]?.status ?? "open" })),
         dueReview: dueReview.map((id) => ({ id, label: label(id) })),
         sessions: sessionStates(view.profile).map((session) => ({
           ...session,
@@ -208,7 +199,7 @@ function missions(profile: ValidatedProfile): readonly Mission[] {
 function runs(sessions: readonly LocalSession[]): readonly RunSession[] {
   return sessions.map((session) => ({
     ref: session.id,
-    open: !session.closed && !session.closing,
+    open: !session.closed,
     ...(session.parent === undefined ? {} : { parent: session.parent }),
   }));
 }
@@ -251,12 +242,10 @@ function runEntries(before: MissionRun, after: MissionRun, at: string): readonly
 export class LearningHost<S> {
   private tail: Promise<unknown> = Promise.resolve();
   private pendingSwitch?: { from: LocalSession; to: ModeSwitch };
-  private readonly closeJobs = new Map<string, Promise<void>>();
   readonly drafts = new Map<string, { base: string; content: PatchContent }>();
   constructor(
     readonly runtime: Runtime<S>,
     readonly confirm: OpenHostOptions<S>["confirm"],
-    readonly onCloseError: (error: unknown) => void = (error) => console.error("Session close failed:", error),
   ) {}
   serial<T>(operation: () => Promise<T>): Promise<T> {
     const result = this.tail.then(operation);
@@ -371,15 +360,10 @@ export class LearningHost<S> {
     );
     return [
       ...event.entries,
-      platform({ kind: "local.session", session: { ...session, closing: undefined, closed: true } }, session.surface),
+      platform({ kind: "local.session", session: { ...session, closed: true } }, session.surface),
     ];
   }
-  private markClosing(session: LocalSession): readonly ProfileLogEntry[] {
-    return session.closed || session.closing
-      ? []
-      : [platform({ kind: "local.session", session: { ...session, closing: identity() } }, session.surface)];
-  }
-  private endingRun(current: LocalSession, profile: ValidatedProfile): readonly ProfileLogEntry[] {
+  private async closingRun(current: LocalSession, profile: ValidatedProfile): Promise<readonly ProfileLogEntry[]> {
     const known = sessionStates(profile);
     const closing = new Set([current.id]);
     for (const id of closing)
@@ -394,61 +378,18 @@ export class LearningHost<S> {
         entries.push(...runEntries(before, result.run, at));
       }
     }
-    for (const session of known) if (closing.has(session.id)) entries.push(...this.markClosing(session));
+    for (const session of known) if (closing.has(session.id)) entries.push(...(await this.closing(session)));
     return entries;
   }
-  async end(session: HostSession): Promise<void> {
+  async close(session: HostSession): Promise<void> {
     const current = await this.current(session);
-    await this.runtime.profile.appendLog(this.endingRun(current, await this.runtime.profile.read()));
-  }
-  async closePending(): Promise<void> {
-    const pending = sessionStates(await this.runtime.profile.read()).filter(
-      (session) => !session.closed && session.closing,
-    );
-    const failures: unknown[] = [];
-    for (const session of pending) {
-      const key = session.closing;
-      if (!key) continue;
-      let job = this.closeJobs.get(key);
-      if (!job) {
-        job = (async () => {
-          // The receiving thread's startup sweep may meet the source's background close.
-          // Lock only this close, leaving the Profile writable throughout model calls.
-          const release = await lock(join(this.runtime.profile.dir, ".close-" + encodeURIComponent(key)), {
-            realpath: false,
-            retries: { forever: true, minTimeout: 10, maxTimeout: 100, randomize: true },
-          });
-          try {
-            const before = await this.current(session);
-            if (before.closed || before.closing !== key) return;
-            const entries = await this.closing(before);
-            // Check under the Profile write lock: another process may have resumed it.
-            await this.runtime.profile.appendLog(entries, (profile) =>
-              sessionStates(profile).some(
-                (current) => current.id === session.id && !current.closed && current.closing === key,
-              ),
-            );
-          } finally {
-            await release();
-          }
-        })();
-        this.closeJobs.set(key, job);
-      }
-      try {
-        await job;
-      } catch (error) {
-        failures.push(error);
-      } finally {
-        this.closeJobs.delete(key);
-      }
-    }
-    if (failures.length) throw new AggregateError(failures, "Session close failed");
+    await this.runtime.profile.appendLog(await this.closingRun(current, await this.runtime.profile.read()));
   }
   async settle(session: HostSession): Promise<ModeSwitch | undefined> {
     const current = await this.current(session);
-    if (current.closed || current.closing || current.mode !== "lesson" || current.entry?.kind !== "lesson") return;
+    if (current.closed || current.mode !== "lesson" || current.entry?.kind !== "lesson") return;
     if (!(await this.context(current)).lesson?.complete) return;
-    await this.end(current);
+    await this.close(current);
     return {
       mode: "charting",
       then: "next",
@@ -479,24 +420,25 @@ export class LearningHost<S> {
         now: view.now,
         minutes: sessionLength(localSettings(view.profile)),
       });
-      if (!stop?.nodes.length) throw new Error("No review due");
+      if (!stop?.nodes.length) throw new SessionEntryRefused("No review due");
       return this.open({ mode: "lesson", entry: { kind: "review", nodes: stop.nodes } });
     }
-    if (!("missionId" in intent)) throw new Error("Expected a Mission entry");
+    if (!("missionId" in intent)) throw new SessionEntryRefused("Expected a Mission entry");
     const reading = (await this.missionReadings()).find(({ mission }) => mission.id === intent.missionId);
-    if (!reading || reading.run.retired?.outcome === "abandoned") throw new Error("Mission is not available");
+    if (!reading || reading.run.retired?.outcome === "abandoned")
+      throw new SessionEntryRefused("Mission is not available");
     const { mission, run, next } = reading;
     if (intent.kind === "continue" && run.active) return this.open({ mode: "empty", resume: run.active });
     if (run.retired && intent.kind !== "continue")
-      throw new Error("A finished Mission can only continue or resume a Session");
+      throw new SessionEntryRefused("A finished Mission can only continue or resume a Session");
     if (intent.kind === "skip-lesson" || intent.kind === "skip-to")
       return this.open({ mode: "lesson", skip: { ...intent, mission: mission.id } });
     if (intent.kind === "tell-tutor" && !intent.request.trim())
-      throw new Error("Tell the tutor what you want to change");
+      throw new SessionEntryRefused("Tell the tutor what you want to change");
     if (intent.kind === "revise-lesson") {
       const view = await this.runtime.snapshot();
       const active = sessionStates(view.profile).find(({ id }) => id === run.active);
-      if (active?.entry?.kind !== "lesson") throw new Error("There is no active Lesson to revise");
+      if (active?.entry?.kind !== "lesson") throw new SessionEntryRefused("There is no active Lesson to revise");
       return this.open({ mode: "lesson", entry: active.entry });
     }
     if (intent.kind === "tell-tutor" || intent.kind === "revise-route" || !mission.targets.length)
@@ -504,8 +446,8 @@ export class LearningHost<S> {
     const stop = next[0];
     if (stop?.kind === "review")
       return this.open({ mode: "lesson", entry: { kind: "review", nodes: stop.nodes }, mission: mission.id });
-    if (run.retired) throw new Error("No review is due for this finished Mission");
-    if (!stop) throw new Error("This Mission has no following stop; revise the route or finish it");
+    if (run.retired) throw new SessionEntryRefused("No review is due for this finished Mission");
+    if (!stop) throw new SessionEntryRefused("This Mission has no following stop; revise the route or finish it");
     if (stop.checkpoint) return this.open({ mode: "charting", entry: { kind: "mission", id: mission.id } });
     return this.open({ mode: "lesson", entry: await this.lessonEntry(mission.id, stop.number) });
   }
@@ -674,11 +616,11 @@ export class LearningHost<S> {
       entries.push(...runEntries(before, result.run, view.now));
       for (const ref of result.close) {
         const outgoing = known.find(({ id }) => id === ref);
-        if (outgoing) entries.push(...this.markClosing(outgoing));
+        if (outgoing) entries.push(...(await this.closing(outgoing)));
       }
     }
     if (pending?.to.then === "next" && (!missionId || pending.from.mission !== missionId))
-      entries.push(...this.endingRun(pending.from, view.profile));
+      entries.push(...(await this.closingRun(pending.from, view.profile)));
     const event = await this.runtime.event(
       { kind: "surface.open", surface: session.surface, format: "local", about },
       session,
@@ -770,7 +712,7 @@ export class LearningHost<S> {
         entries.push(...runEntries(before, result.run, view.now));
         for (const id of result.close) {
           const outgoing = sessionStates(view.profile).find((item) => item.id === id);
-          if (outgoing) entries.push(...this.markClosing(outgoing));
+          if (outgoing) entries.push(...(await this.closing(outgoing)));
         }
       }
       entries.push(platform({ kind: "local.session", session: updated }, session.surface));
@@ -834,23 +776,13 @@ export class LearningHost<S> {
   }
   async turn(input: HostSession, learnerMessage?: string): Promise<HostChatSetup> {
     const session = await this.current(input);
-    if (session.closed || session.closing) throw new Error("Session is ended; resume it first");
+    if (session.closed) throw new Error("Session is closed; resume it first");
     let view = await this.runtime.snapshot();
     let ctx = await this.context(session);
     if (learnerMessage !== undefined && view.theory.chat?.reply) {
       await this.runtime.execute(view.theory.chat.reply(ctx, learnerMessage), session);
       view = await this.runtime.snapshot();
       ctx = await this.context(session);
-    }
-    if (learnerMessage === undefined && transcript(view.profile, session.surface).turns.length === 0) {
-      const latest = sessionStates(view.profile)
-        .flatMap(({ surface }) => transcript(view.profile, surface).turns)
-        .filter(({ speaker, text }) => speaker.kind === "learner" && text.trim() !== "")
-        .sort((a, b) => b.at.localeCompare(a.at))[0];
-      ctx = {
-        ...ctx,
-        opening: { latestLearnerMessage: latest ? Array.from(latest.text).slice(0, 400).join("") : undefined },
-      };
     }
     const selected = this.mode(view.theory, session.mode, session.entry);
     const program = selected ? selected.setup(ctx) : view.theory.chat?.turn(ctx);
@@ -866,7 +798,7 @@ export class LearningHost<S> {
       run: (args: unknown) =>
         this.serial(async () => {
           const current = await this.current(session);
-          if (current.closed || current.closing || current.mode !== session.mode)
+          if (current.closed || current.mode !== session.mode)
             throw new Error("Tool belongs to an inactive Session mode");
           const result = await this.runtime.prepare(tool.run(args, await this.context(current)), current);
           const feature = await this.runtime.event(
@@ -933,10 +865,6 @@ export class LearningHost<S> {
     }
     if (typeof localSettings(view.profile).timezone !== "string")
       await this.runtime.profile.appendLog([platform({ kind: "local.config", timezone: this.runtime.timezone })]);
-    // Only persisted closing tokens record an interrupted close. An unmarked Session
-    // may still be live in another host, including Charting without a Mission run.
-    // Recovery must not delay startup of a thread receiving a Session handoff.
-    void this.closePending().catch(this.onCloseError);
   }
 }
 export async function openHost<S>(options: OpenHostOptions<S>): Promise<Host> {
@@ -945,11 +873,7 @@ export async function openHost<S>(options: OpenHostOptions<S>): Promise<Host> {
   const timezone = checkedTimezone(
     typeof config.timezone === "string" ? config.timezone : Intl.DateTimeFormat().resolvedOptions().timeZone,
   );
-  const learning = new LearningHost(
-    new Runtime(profile, options.theories, options.model, timezone),
-    options.confirm,
-    options.onCloseError ?? ((error) => console.error("Session close failed:", error)),
-  );
+  const learning = new LearningHost(new Runtime(profile, options.theories, options.model, timezone), options.confirm);
   await learning.start();
   const hub = connectHub(profile, options.theories, options.confirm, options.hub);
   return {
@@ -959,12 +883,7 @@ export async function openHost<S>(options: OpenHostOptions<S>): Promise<Host> {
       begin: (intent) => learning.serial(() => learning.begin(intent)),
       turn: (session, input) => learning.serial(() => learning.turn(session, input.learnerMessage)),
       settle: (session) => learning.serial(() => learning.settle(session)),
-      end: (session) => learning.serial(() => learning.end(session)),
-      closePending: () => learning.closePending(),
-      close: async (session) => {
-        await learning.serial(() => learning.end(session));
-        await learning.closePending();
-      },
+      close: (session) => learning.serial(() => learning.close(session)),
     },
     missions: {
       list: () => learning.missionReadings(),

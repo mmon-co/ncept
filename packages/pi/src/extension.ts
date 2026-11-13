@@ -157,22 +157,11 @@ export default function ncept(pi: ExtensionAPI) {
       },
       theories,
       model,
-      onCloseError: (error) => context.ui.notify("Session close failed: " + String(error), "error"),
       confirm: async (proposal) => {
-        const detail = JSON.stringify(proposal.detail, null, 2);
-        let message = proposal.description + "\n\n" + detail;
-        // bb's pi bridge cancels confirms over 8192 characters. Plain pi can show
-        // the full proposal; only the bridge needs a file for an oversized detail.
-        if (process.env.BB_THREAD_ID && message.length > 8000) {
-          const file = join(
-            "proposals",
-            new Date().toISOString().replace(/[:.]/g, "-") + "-" + proposal.kind + ".json",
-          );
-          await mkdir(join(context.cwd, "proposals"), { recursive: true });
-          await writeFile(join(context.cwd, file), detail + "\n");
-          message = proposal.description.slice(0, 7000) + "\n\nFull change: " + join(context.cwd, file);
-        }
-        const accepted = await context.ui.confirm(proposal.title, message);
+        const accepted = await context.ui.confirm(
+          proposal.title,
+          proposal.description + "\n\n" + JSON.stringify(proposal.detail, null, 2),
+        );
         if (proposal.kind === "hub.import") importConfirmed = accepted;
         return accepted;
       },
@@ -226,9 +215,14 @@ export default function ncept(pi: ExtensionAPI) {
     await host.profile.registerSession(active.surface, basename(file), { trusted: ctx.isProjectTrusted() });
   }
 
-  // The mode governs ncept's own tools; the learner's harness tools stay theirs in every mode.
-  function permitted(name: string): boolean {
-    return !ownTools.has(name) || !!mounted?.tools.some((tool) => tool.name === name);
+  function permitted(name: string, description: string): boolean {
+    if (ownTools.has(name)) return !!mounted?.tools.some((tool) => tool.name === name);
+    if (
+      mounted?.capabilities.includes("bash") &&
+      ["bash", "powershell", "edit", "write", "grep", "find", "ls"].includes(name)
+    )
+      return true;
+    return !!mounted?.capabilities.includes("web") && /web|search|browse|fetch/i.test(name + " " + description);
   }
 
   async function prepare(ctx: ExtensionContext, learnerMessage?: string): Promise<HostChatSetup> {
@@ -294,22 +288,7 @@ export default function ncept(pi: ExtensionAPI) {
           if (!mounted) throw new Error("No active learning mode.");
           const currentTool = mounted.tools.find((candidate) => candidate.name === tool.name);
           if (!currentTool) throw new Error("Tool is not mounted in this mode.");
-          let result = await currentTool.run(input);
-          // Pi returns false for both No and dismissal, so its tutor cannot infer
-          // a refusal from the local host's boolean-confirmation result.
-          if (
-            result.content &&
-            typeof result.content === "object" &&
-            "status" in result.content &&
-            result.content.status === "refused"
-          )
-            result = {
-              ...result,
-              content: {
-                status: "not-accepted",
-                message: "The learner declined or did not answer. No change was applied.",
-              },
-            };
+          const result = await currentTool.run(input);
           if (result.switch && result.switch.then === "here") {
             active = {
               ...current,
@@ -317,7 +296,6 @@ export default function ncept(pi: ExtensionAPI) {
               ...(result.switch.entry ? { entry: result.switch.entry } : {}),
             };
             await prepare(toolCtx);
-            closePending(h, toolCtx);
           } else if (result.switch) {
             const to = result.switch;
             const carry = await carryFor(toolCtx, to);
@@ -335,7 +313,7 @@ export default function ncept(pi: ExtensionAPI) {
     pi.setActiveTools(
       pi
         .getAllTools()
-        .filter((tool) => permitted(tool.name))
+        .filter((tool) => permitted(tool.name, tool.description))
         .map(({ name }) => name),
     );
     return mounted;
@@ -370,10 +348,6 @@ export default function ncept(pi: ExtensionAPI) {
     );
   }
 
-  function closePending(h: Host, ctx: ExtensionContext) {
-    void h.sessions.closePending().catch((error) => ctx.ui.notify("Session close failed: " + String(error), "error"));
-  }
-
   async function enter(
     ctx: ExtensionContext & Partial<Pick<ExtensionCommandContext, "newSession">>,
     selection: Selection,
@@ -386,7 +360,7 @@ export default function ncept(pi: ExtensionAPI) {
     const empty = !ctx.sessionManager.getBranch().some((entry) => entry.type === "message");
     await sync(ctx);
     // Skip admission needs the current stop; it closes the outgoing Mission Session itself.
-    if (old && !aside && !selection.skip) await h.sessions.end(old);
+    if (old && !aside && !selection.skip) await h.sessions.close(old);
     const opened = await h.sessions.open(selection);
     if (empty) {
       active = opened;
@@ -394,7 +368,6 @@ export default function ncept(pi: ExtensionAPI) {
       pi.appendEntry(STATE, { id: opened.id });
       if (carry) pi.sendMessage({ customType: "ncept.carry", content: carry, display: false });
       if (kickoff) pi.sendUserMessage(kickoff);
-      closePending(h, ctx);
       return;
     }
     let claimed: (() => Promise<void | string>) | undefined;
@@ -402,9 +375,7 @@ export default function ncept(pi: ExtensionAPI) {
       session: opened.id,
       mode: opened.mode,
       aside,
-      ...(kickoff
-        ? { kickoff, learnerKickoff: selection.entry?.kind === "goal" && selection.entry.text === kickoff }
-        : {}),
+      ...(kickoff ? { kickoff } : {}),
       ...(carry ? { carry } : {}),
       claim: (open) => {
         claimed ??= open;
@@ -421,18 +392,15 @@ export default function ncept(pi: ExtensionAPI) {
             { customType: "ncept.continuation", content: continuation, display: false },
             { triggerTurn: true },
           );
-        closePending(h, ctx);
         return continuation;
       } catch (error) {
-        await h.sessions.end(opened);
+        await h.sessions.close(opened);
         active = old ? await h.sessions.open({ mode: old.mode, resume: old.id }) : undefined;
-        closePending(h, ctx);
         throw error;
       }
     }
     const finish = async (command: Pick<ExtensionCommandContext, "newSession">) => {
       const parentSession = ctx.sessionManager.getSessionFile();
-      let destination = ctx;
       const result = await command.newSession({
         ...(parentSession ? { parentSession } : {}),
         setup: async (sm) => {
@@ -440,17 +408,14 @@ export default function ncept(pi: ExtensionAPI) {
           if (carry) sm.appendCustomMessageEntry("ncept.carry", carry, false);
         },
         withSession: async (fresh) => {
-          destination = fresh;
-          context = fresh;
           if (kickoff) await fresh.sendUserMessage(kickoff);
         },
       });
       if (result.cancelled) {
-        await h.sessions.end(opened);
+        await h.sessions.close(opened);
         active = old ? await h.sessions.open({ mode: old.mode, resume: old.id }) : undefined;
         ctx.ui.notify("Session switch cancelled.", "info");
       }
-      closePending(h, destination);
     };
     if (ctx.newSession) await finish({ newSession: ctx.newSession });
     else pendingEnter = finish;
@@ -476,14 +441,6 @@ export default function ncept(pi: ExtensionAPI) {
   });
   pi.on("session_start", async (_event, ctx) => {
     await dashboard(ctx);
-    const path = join(ctx.cwd, ".pi/settings.json");
-    const settings = JSON.parse(await readFile(path, "utf8"));
-    if (settings.codemode?.mode === undefined) {
-      // Project settings keep native tools declared under an agent-directory "only" loadout.
-      // Existing Profiles pick this up on their next pi start.
-      settings.codemode = { ...settings.codemode, mode: "on" };
-      await writeFile(path, JSON.stringify(settings, null, 2) + "\n");
-    }
   });
   pi.on("before_agent_start", async (event, ctx) => {
     ctx.ui.setWidget("ncept", undefined);
@@ -544,7 +501,8 @@ export default function ncept(pi: ExtensionAPI) {
     };
   });
   pi.on("tool_call", (event) => {
-    if (!permitted(event.toolName))
+    const tool = pi.getAllTools().find(({ name }) => name === event.toolName);
+    if (!tool || !permitted(tool.name, tool.description))
       return { block: true, reason: "This tool is not mounted in the current learning mode." };
   });
   pi.on("turn_end", async (_event, ctx) => {
