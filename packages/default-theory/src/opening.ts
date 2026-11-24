@@ -15,15 +15,15 @@ export function lessonOpening(graph: ResolvedGraph, nodes: readonly NodeId[], mi
   );
   return {
     instruction:
-      "Recheck prerequisites marked fadingPrerequisiteOfHere with fresh problems (material Skill, review.md) before building on them. Then make and open the Lesson’s Materials per the focus Nodes’ guidance (ask first only if that guidance leaves the work undecided). Introduce the Lesson—what its focus Nodes cover, its Materials in order, what completes it, and what follows. If there was no fading-prerequisite recheck and the focus Nodes have prior prerequisites with Records and no authored first action or conjectured-measure opener supersedes it, open with a quick retrieval prompt on prior work rather than a recap (recording the attempt with retrieval-opener); otherwise elicit the first action (using the first Node’s authored first action if supplied; later Nodes’ openings wait until those Nodes are reached).",
+      "On a Mission with a method conjecture, read the next unmet milestone Node’s trail first. Use a fresh attempt or elicit one per the Lesson Skill before opening focus Materials. Recheck prerequisites marked fadingPrerequisiteOfHere before building on them (material Skill, review.md). Make and open Materials per the focus Nodes’ guidance (ask first only if it leaves the work undecided), then introduce the Lesson: its scope, Materials in order, what completes it, and what follows. Elicit the authored first action if supplied; otherwise, if neither a milestone attempt nor a recheck opened the Lesson and prerequisites have Records, use a quick retrieval prompt (record with retrieval-opener). Later Nodes’ openings wait until those Nodes are reached.",
     facts: {
       focus: nodes.map((node) => ({
         ...label(node),
-        completion: defaultNodeCompletion(graph, node) ?? "Establish completion following this Node’s guidance.",
+        completion: defaultNodeCompletion(graph, node) ?? null,
       })),
       ...(prerequisites.size === 0 ? {} : { prerequisites: [...prerequisites].map(label) }),
       completion:
-        "The Lesson completes when every focus Node’s completion query holds. Keep existing queries; set missing ones per each Node’s guidance.",
+        "The Lesson clears when every focus Node’s completion query holds. Keep the chart’s queries; fill a missing one or correct a plainly wrong one as a light revision.",
       follows: [...following].map(label),
     },
   };
