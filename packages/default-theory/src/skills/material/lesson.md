@@ -5,7 +5,7 @@ Carry on into the next Lesson when time and attention allow. Recount and end the
 1. **Read the Lesson:** focus Nodes, criteria, guidance, memory, trail and Materials (`items`). On a conjectured Mission, read the next unmet milestone Node's `theory trail` before teaching. If an adopted Patch's Materials are open, wait for the learner.
 
 2. **Start with the work:**
-   - **Conjectured Mission:** use any attempt already recorded on that Node since the last teaching. Otherwise ask for a short attempt at the milestone's whole performance at a rung they can currently attempt, leaving most of the sitting for teaching. Record it on the milestone Node, judging aid as usual. Teach to what broke in the Lesson's Nodes; file a `missing-capability` proposal if the miss traces to no Node.
+   - **Conjectured Mission:** use the newest attempt on that Node if it follows the last teaching, including attempts from another Session. If the newest precedes that teaching or the trail is empty, ask for a short attempt at the milestone's whole performance at a rung they can currently attempt, leaving most of the sitting for teaching. Record it on the milestone Node, judging aid as usual. Teach to what broke in the Lesson's Nodes; file a `missing-capability` proposal if the miss traces to no Node.
    - **Retrieval opener:** unless the first action is authored or the measure comes first, open on a prerequisite or recent Node with prior Records instead of recapping. Record via `retrieval-opener`.
    - **Memory work:** add and open the cards in one batch.
    - **Real-world step:** open a brief on what to do, why, what done looks like and useful prep. The work is the check; record reports and leave a host reminder.

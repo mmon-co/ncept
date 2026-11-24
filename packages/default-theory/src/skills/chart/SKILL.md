@@ -18,7 +18,7 @@ Resolve dependencies from the settled Mission. For a Patch, chart for a typical 
    - For a self-charted Mission, name its measure in assessment guidance: observations on the next unmet milestone Node, with a metric where useful. In teaching guidance, state the method, its source and what on the measure counts against it. An adopted Patch carries its author's method without a conjecture.
    - Milestone 0 holds what the learner says they already know or did, quoting their words as claims.
 
-4. **Elaborate the first section.** Work back from the milestone into checkable prerequisites. Give every elaborated Node `pedagogy:criterion` and `pedagogy:completion`: strict at milestones (full conditions), loose at other Nodes. See `records` for query syntax. Leave later sections coarse with `pedagogy:elaborate: true` for their preceding check-in.
+4. **Elaborate the first section.** Work back from the milestone into checkable prerequisites. Give every elaborated Node `pedagogy:criterion` and `pedagogy:completion`: strict at milestones (full conditions), loose at other Nodes. Load `records` for query syntax before drafting. Leave later sections coarse with `pedagogy:elaborate: true` for their preceding check-in.
 
 5. **Propose** the draft as a revision setting the Mission's targets, or as a graph diff when targets don't change (content for others carries no claims). Don't write a syllabus; the theory derives the path.
 
