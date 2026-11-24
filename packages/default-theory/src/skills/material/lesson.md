@@ -1,20 +1,20 @@
 # lesson
 
-When a short Lesson clears and there is time and attention left, carry on into the next Lesson. When it makes sense to stop, recount what the learner did and end the Session even if its Lesson is unfinished.
+Carry on into the next Lesson when time and attention allow. Recount and end the Session when it makes sense, even mid-Lesson.
 
-1. **Read the Lesson:** the current Lesson in context, its focus Nodes, their criteria, guidance, memory, trail, and existing Materials (`items`). If the Mission names a measure, also read the next milestone's trail for prior attempts and what broke. If an adopted Patch's Materials are already open, wait for the learner.
+1. **Read the Lesson:** focus Nodes, criteria, guidance, memory, trail and Materials (`items`). On a conjectured Mission, read the next unmet milestone Node's `theory trail` before teaching. If an adopted Patch's Materials are open, wait for the learner.
 
-2. **When starting a Lesson, open the work the focus Nodes' guidance names, set completion, and bridge from prior work:**
-   - **Retrieval opener:** when the focus Nodes have prior prerequisites with Records (and no authored first action or conjectured-measure opener supersedes it), open with a quick retrieval prompt on a prerequisite or recent Node instead of a recap, recording the learner's attempt via `retrieval-opener`.
-   - **Memory work:** add the cards in one step, open them, and set each Node's `pedagogy:completion` query to its card recalls.
-   - **Real-world step:** open a brief Material covering what to do, what it serves (its dependents), what done looks like, and any useful prep (drafting, rehearsing a conversation). Set `pedagogy:completion` to the evidence its criterion requires; the work itself is the check (record reports per `records`), and leave a return reminder through the host's mechanics.
-   - **Exercise-based work:** add teaching Material and one assessment set of short, single-question tasks, setting `pedagogy:completion` for the focus Nodes to their criteria. Link the assessment set from the end of the teaching reading using the host's format so the learner opens it from there, and open only that reading.
-   - **Conjectured Mission with a measure:** open an unaided attempt at the measure first and hold teaching until it ends—the milestone's short task trimmed to what the focus Nodes serve, recorded on the milestone Node with its conditions. Then build teaching and practice around what broke, skipping what the attempt already showed.
+2. **Start with the work:**
+   - **Conjectured Mission:** use any attempt already recorded on that Node since the last teaching. Otherwise ask for a short attempt at the milestone's whole performance at a rung they can currently attempt, leaving most of the sitting for teaching. Record it on the milestone Node, judging aid as usual. Teach to what broke in the Lesson's Nodes; file a `missing-capability` proposal if the miss traces to no Node.
+   - **Retrieval opener:** unless the first action is authored or the measure comes first, open on a prerequisite or recent Node with prior Records instead of recapping. Record via `retrieval-opener`.
+   - **Memory work:** add and open the cards in one batch.
+   - **Real-world step:** open a brief on what to do, why, what done looks like and useful prep. The work is the check; record reports and leave a host reminder.
+   - **Exercises:** add teaching and one set of short, single-question tasks. Link the Set at the end of the reading using the host's format; open only the reading.
 
-3. **Teach as the Mission's and Nodes' guidance directs,** following its sequence. Revise the chart lightly when teaching shows it wrong (a missing prerequisite, a criterion or completion query that misses the intent, a Node split, or the Mission's method); switch to Chart only when the revision would pull the sitting off teaching. Keep `missing-capability` for noting a gap without stopping.
+3. **Follow Mission and Node guidance.** Keep completion queries; fill missing ones or lightly revise plainly wrong ones. Revise the chart in place for a missing prerequisite, misleading criterion, Node split or method change; switch to Chart only when the revision would pull the sitting off teaching.
 
-4. **When a run ends unmet:** read the results, teach what was missed, and add fresh assessment items against the same checklist (rerun an existing set only if it generates new instances). Trace an error fitting no Node to a `missing-capability` proposal; propose a Review for a prerequisite that keeps failing.
+4. **After an unmet Lesson assessment:** teach to the results; use fresh items against the same checklist (reuse a set only if it generates fresh instances). Propose a Review for recurring prerequisite misses, or `missing-capability` for a miss that traces to no Node.
 
-5. **When the measure hasn't moved** across Lessons since the Mission's method was set, the method failed: propose a Mission revision replacing it while recording what the old method did to the measure. Involve the learner as far as their saved preference asks; otherwise state in a sentence what's changing and why.
+5. **If the measure stays flat since the method was set,** propose an ordinary Mission revision in this Session: replace the method and retain what the old one did to the measure. Follow the learner's saved preference for input and explanation; otherwise say what changes and why in one sentence, with no question. If the measure stayed flat after one change, open a check-in as for “the course isn't working” instead.
 
-**Cheat sheet & references:** Lessons are rarely revisited; references are. Maintain one cheat-sheet Document per Patch (with a glossary where the domain has its own terms, adding each term once the learner can use it). The first Lesson using a Node's `pedagogy:resources` adds it to a references Material with locators for its Nodes.
+**References:** Maintain one cheat-sheet Document per Patch, with a glossary where the domain has its own terms. Add each term once the learner can use it. The first Lesson using a Node's `pedagogy:resources` adds it to a references Material with Node locators.
