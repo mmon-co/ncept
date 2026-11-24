@@ -3,7 +3,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { composePatch, emptyPatch, isObservation, type Mission } from "@mmon-co/ncept-core";
-import { defaultTheory } from "@mmon-co/ncept-default-theory";
+import { defaultTheory, skillBody } from "@mmon-co/ncept-default-theory";
 import { init, openHost, openProfile, type HostChatSetup, type Model } from "../src/index";
 
 const dirs: string[] = [];
@@ -78,6 +78,17 @@ test("a goal switches to a Lesson, records a demonstration, and the next Session
   if (!switched.switch) throw new Error("No mode switch");
   const lesson = await host.sessions.open(switched.switch);
   const setup = await host.sessions.turn(lesson, {});
+  expect(tool(setup, "edit_graph_draft")).toBeDefined();
+  expect((await tool(setup, "skill").run({ name: "chart" })).content).toMatchObject({ body: skillBody("chart") });
+  const edit = tool(setup, "edit_metadata");
+  const nodes = ["node-addition"];
+  const before = await host.profile.files();
+  const refusal = await edit
+    .run({ nodes, properties: { "pedagogy:milestone": true } })
+    .catch((error: unknown) => error);
+  expect(refusal).toEqual(new Error("Metadata key is not editable in this mode"));
+  expect(await host.profile.files()).toEqual(before);
+  expect((await edit.run({ nodes, properties: { "pedagogy:completion": null } })).content).toHaveProperty("patch");
   await demonstrate(setup);
   await host.profile.writeSession(
     lesson.surface,

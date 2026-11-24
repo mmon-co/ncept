@@ -43,7 +43,7 @@ export function skillsForMode(mode?: string): SkillMeta[] {
         : mode === "charting"
           ? new Set(["mission", "chart", "checkpoint"])
           : mode === "lesson"
-            ? new Set(["material", "records"])
+            ? new Set(["material", "records", "chart"])
             : mode === undefined || mode === ""
               ? new Set(all.map(({ name }) => name))
               : undefined;

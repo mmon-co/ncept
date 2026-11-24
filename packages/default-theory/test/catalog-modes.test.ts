@@ -1,5 +1,21 @@
 import { expect, test } from "bun:test";
-import { catalogToolsForMode, resolveDefaultCatalogProgram } from "@mmon-co/ncept-default-theory";
+import {
+  CATALOG_MODE_METADATA_KEYS,
+  CATALOG_MODE_TOOLS,
+  catalogToolsForMode,
+  resolveDefaultCatalogProgram,
+  skillsForMode,
+} from "@mmon-co/ncept-default-theory";
+
+test("Lesson mounts Chart's tools and Skill, with a completion-only direct metadata edit", () => {
+  expect(CATALOG_MODE_TOOLS.lesson).toEqual(
+    expect.arrayContaining([...CATALOG_MODE_TOOLS.charting, "material", "edit_metadata"]),
+  );
+  expect(CATALOG_MODE_METADATA_KEYS.lesson).toEqual(["pedagogy:completion"]);
+  expect(skillsForMode("lesson").map(({ name }) => name)).toEqual(
+    expect.arrayContaining(["chart", "material", "records"]),
+  );
+});
 
 const field = (value: unknown, key: string): unknown =>
   typeof value === "object" && value !== null && key in value
