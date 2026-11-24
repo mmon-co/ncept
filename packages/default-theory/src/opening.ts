@@ -3,7 +3,12 @@ import type { MissionContext } from "@mmon-co/ncept-core/theory";
 import { defaultNodeCompletion } from "./state.js";
 
 /** The same first work and Lesson facts on every tutoring host. */
-export function lessonOpening(graph: ResolvedGraph, nodes: readonly NodeId[], mission?: Pick<MissionContext, "nodes">) {
+export function lessonOpening(
+  graph: ResolvedGraph,
+  nodes: readonly NodeId[],
+  mission?: Pick<MissionContext, "nodes">,
+  milestone?: NodeId,
+) {
   const label = (node: NodeId) => ({ node, label: nodeCascadedProperty(graph, node, NODE_LABEL_PROPERTY) });
   const prerequisites = new Set(
     graph.edges.filter(({ from, to }) => nodes.includes(to) && !nodes.includes(from)).map(({ from }) => from),
@@ -15,8 +20,9 @@ export function lessonOpening(graph: ResolvedGraph, nodes: readonly NodeId[], mi
   );
   return {
     instruction:
-      "On a Mission with a method conjecture, read the next unmet milestone Node’s trail before teaching or opening focus Materials. Use a fresh attempt at the milestone or elicit one per the Lesson Skill. Otherwise make and open Materials per the focus Nodes’ guidance (ask first only if it leaves the work undecided), then introduce the Lesson: its scope, Materials in order, what completes it, and what follows. Elicit the authored first action if supplied, or use a quick retrieval prompt when prerequisites have Records (record with retrieval-opener). Later Nodes’ openings wait until those Nodes are reached.",
+      "On a Mission with a method conjecture, read the measure Node’s trail before teaching or opening focus Materials. Use a fresh attempt at the milestone or elicit one per the Lesson Skill. Otherwise make and open Materials per the focus Nodes’ guidance (ask first only if it leaves the work undecided), then introduce the Lesson: its scope, Materials in order, what completes it, and what follows. Elicit the authored first action if supplied, or use a quick retrieval prompt when prerequisites have Records (record with retrieval-opener). Later Nodes’ openings wait until those Nodes are reached.",
     facts: {
+      ...(milestone === undefined ? {} : { measure: label(milestone) }),
       focus: nodes.map((node) => ({
         ...label(node),
         completion: defaultNodeCompletion(graph, node) ?? null,

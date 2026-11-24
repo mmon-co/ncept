@@ -196,6 +196,7 @@ function tutorOpening(ctx: ChatContext<DefaultState>): string | undefined {
       ctx.graph,
       nodes,
       ctx.missions?.find(({ id }) => id === here.mission.id),
+      here.section.milestone,
     );
   return [
     "Initial tutor-led turn (host context, not learner speech). " +
