@@ -15,4 +15,4 @@ description: The Session opened on a check-in, or the learner says the course, o
 
 3. **Elaborate the next section** as in `chart`, including deferred gaps. Set completion beside each criterion and clear `elaborate`. In a self-charted Mission, update assessment guidance to name the next unmet milestone as measure; state any revised conjecture in teaching guidance per `mission`.
 
-4. **Propose** the changes as a graph diff for the Mission. At the final check-in, give the Mission retrospective—what they can do now—then retire the Mission (with an extension or next Mission if they want one).
+4. **Propose** a graph diff. At the final check-in, recount what they can do now and retire the Mission; extend or start another if wanted.
