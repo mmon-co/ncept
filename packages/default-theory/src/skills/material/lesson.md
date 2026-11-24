@@ -5,7 +5,7 @@ When a milestone clears, recount, name the check-in as next, and close. Otherwis
 1. **Read the Lesson:** focus Nodes, criteria, guidance, memory, trail and Materials (`items`). On a conjectured Mission, read the next unmet milestone Node's `theory trail` before teaching. If an adopted Patch's Materials are open, wait for the learner.
 
 2. **Start with the work:**
-   - **Conjectured Mission:** teach to the newest attempt if it's since the last teaching, even from elsewhere. Otherwise elicit a short attempt at an attainable rung of the milestone's whole performance. Record on the milestone, judging aid as usual. Teach to what broke; use `record_missing_capability` if the miss fits no Node.
+   - **Conjectured Mission:** use the newest attempt if it's since the last teaching, even from elsewhere. Otherwise elicit a short whole-performance attempt at a useful rung they can try, leaving most of the sitting for teaching. If no rung is viable yet, teach the first missing prerequisite. Record attempts on the milestone Node, judging aid as usual. Teach to what broke in the Lesson's Nodes; use `record_missing_capability` if the miss fits no Node.
    - Recheck `fadingPrerequisiteOfHere` with fresh problems before building on them ([review.md](review.md)). Otherwise open with retrieval on a prerequisite or recent Node with Records unless an authored action or measure comes first. Record via `retrieval-opener`.
    - **Memory:** add and open cards in one batch. **Real-world step:** brief the task, purpose, standard and prep. Record the work as the check; leave a host reminder.
    - **Exercises:** add teaching and a Set of short, single-question tasks. Link the Set at the reading's end; open only the reading.
