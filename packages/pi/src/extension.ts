@@ -12,6 +12,7 @@ import { defaultTheory } from "@mmon-co/ncept-default-theory";
 import {
   clearHubCredentials,
   openHost,
+  openInBrowser,
   parsePiSession,
   type Host,
   type HostSession,
@@ -153,6 +154,11 @@ export default function concept(pi: ExtensionAPI) {
         clientMetadataUrl: "https://pi.dev/oauth/client.json",
         url: process.env.CONCEPT_HUB_URL,
         credentialsFile: process.env.CONCEPT_CREDENTIALS_FILE,
+        // A headless terminal can open a browser nobody sees; show the address too.
+        openUrl: async (url) => {
+          context.ui.notify("Sign in to Common Concept: " + url, "info");
+          await openInBrowser(url).catch(() => undefined);
+        },
       },
       theories,
       model,

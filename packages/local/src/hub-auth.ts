@@ -92,7 +92,8 @@ async function load(path: string): Promise<StoredCredentials> {
     throw error;
   }
 }
-async function browser(url: string): Promise<void> {
+/** Open `url` in the platform's default browser. */
+export async function browser(url: string): Promise<void> {
   const command = process.platform === "darwin" ? "open" : process.platform === "win32" ? "rundll32" : "xdg-open";
   const args = process.platform === "win32" ? ["url.dll,FileProtocolHandler", url] : [url];
   await new Promise<void>((resolve, reject) => {
