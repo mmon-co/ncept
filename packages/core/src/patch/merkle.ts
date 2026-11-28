@@ -687,6 +687,7 @@ export function packedPatchReader(get: Get) {
   return {
     chunks,
     read,
+    walk,
     decode: (e: PackedOperationEntry) => walk(decode(e)),
     prefetch,
     async projection(m: PatchManifest) {
@@ -746,7 +747,11 @@ function* unpack(m: PatchManifest, directories = true): Walk<PatchContent> {
   return { bases: m.bases, metadata: m.metadata, delta: { operations: ops } };
 }
 /** Recover all operations from the subject pages for validation, without opening key directories. */
-export const indexedPatchContentAsync = (manifest: PatchManifest, getChunk: Get) =>
-  runAsync(unpack(manifest, false), getChunk);
+export async function indexedPatchContentAsync(manifest: PatchManifest, getChunk: Get) {
+  if (!isPatchManifest(manifest)) throw new Error("invalid Patch manifest");
+  const reader = packedPatchReader(getChunk);
+  await reader.prefetch(indexedPatchChunks(manifest));
+  return reader.walk(unpack(manifest, false));
+}
 export const unpackPatchContent = (manifest: PatchManifest, getChunk: Get) => run(unpack(manifest), getChunk);
 export const unpackPatchContentAsync = (manifest: PatchManifest, getChunk: Get) => runAsync(unpack(manifest), getChunk);
