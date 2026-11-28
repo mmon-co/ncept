@@ -1,7 +1,13 @@
 import { namespaceCapture, type PatchInstanceId, type PatchCopy } from "./copy.js";
 import { canonicalJson } from "../digest.js";
 import { PatchCompileError } from "./errors.js";
-import { readSparseManifest, resolveSparsePatchView, sparseReader, type SparsePatchInput } from "./sparse.js";
+import {
+  readSparseManifest,
+  resolveSparsePatch,
+  resolveSparsePatchView,
+  sparseReader,
+  type SparsePatchInput,
+} from "./sparse.js";
 import { resolvePatchBundle } from "./resolve.js";
 import { takeBase } from "./select.js";
 import { discoveryTags } from "./metadata.js";
@@ -255,15 +261,33 @@ export function reifyView(
 export async function reifySparseView(
   view: SelectedGraph,
   target: ReificationTarget,
-  retained: { bundle: SparsePatchInput; bases: readonly ExactPatchRef[] },
+  retained: { bundle: SparsePatchInput; bases: readonly ExactPatchRef[]; take?: BaseTake },
 ): Promise<PatchContent> {
   const input = sparseReader(retained.bundle);
   const { store } = input;
   const terminal = await readSparseManifest(store, input.terminal);
   const bases = retainedRefs(view, { ref: input.terminal, bases: terminal.bases }, retained.bases);
-  const metadataSets = new Set(view.metadataSets.map((set) => set.id));
   const closure = new Map<string, RevisionHeader>();
   const graphs: ResolvedGraph[] = [];
+  // An exported sparse reading only proves its selection; don't demand a wider reading
+  // just to choose a take when the caller already knows the take to use.
+  if (retained.take !== undefined) {
+    const taken = bases.map(({ identity, digest }) => ({ identity, digest, take: retained.take }));
+    for (const ref of taken) {
+      const { graph } = await resolveSparsePatch(ref, store, { roots: [ref] });
+      graphs.push(graph);
+      for (const member of graph.patchOrder)
+        closure.set(
+          exactPatchRefKey(member),
+          await readSparseManifest(store, member).then(({ metadata }) => ({
+            ref: member,
+            metadata,
+          })),
+        );
+    }
+    return capture(view, target, fromGraphs(view, graphs, closure), undefined, taken);
+  }
+  const metadataSets = new Set(view.metadataSets.map((set) => set.id));
   for (const { identity, digest } of bases) {
     const resolved = await resolveSparsePatchView({ identity, digest }, store, {}, undefined, {
       metadataSets,
@@ -281,6 +305,7 @@ function capture(
   target: ReificationTarget,
   inherited: Inheritance,
   destination?: PatchInstanceId,
+  bases?: PatchContent["bases"],
 ): PatchContent {
   const masked = new Set(
     inherited.masks
@@ -407,7 +432,7 @@ function capture(
 
   const copy = typeof destination === "string" ? namespaceCapture(view, { operations }, destination) : undefined;
   return {
-    bases: inherited.bases.map((graph) => captureBase(graph, view, operations)),
+    bases: bases ?? inherited.bases.map((graph) => captureBase(graph, view, operations)),
     delta: copy?.delta ?? { operations },
     metadata: {
       ...target.metadata,

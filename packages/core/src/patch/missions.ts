@@ -128,7 +128,14 @@ export function readReifiedMissions(
   content: Pick<PatchContent, "metadata">,
   graph: Pick<ResolvedGraph, "nodes">,
 ): readonly ReifiedMission[] {
-  const encoded = content.metadata.properties[MISSION_SUGGESTIONS_PROPERTY];
+  const missions = reifiedMissionDefinitions(content.metadata);
+  validateSuggestions(missions, graph);
+  return missions;
+}
+
+/** Decode the authored definitions before their target Nodes are resolved. */
+export function reifiedMissionDefinitions(metadata: PatchMetadata): readonly ReifiedMission[] {
+  const encoded = metadata.properties[MISSION_SUGGESTIONS_PROPERTY];
   if (encoded === undefined) return [];
   let value: unknown;
   try {
@@ -138,7 +145,6 @@ export function readReifiedMissions(
   }
   if (!Array.isArray(value) || !value.every(isReifiedMission))
     throw new PatchCompileError("invalid-metadata-value", "Invalid Mission suggestions metadata");
-  validateSuggestions(value, graph);
   return value;
 }
 

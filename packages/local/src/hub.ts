@@ -8,6 +8,7 @@ import {
   contentAttachments,
   extractSparseClosure,
   exactPatchRefKey,
+  indexedPatchContentAsync,
   isContentDigest,
   isMissionRevision,
   latestMissionRevision,
@@ -16,8 +17,7 @@ import {
   PATCH_MISSIONS_PROPERTY,
   readReifiedMissions,
   reifyProfileMissions,
-  relocateGuidance,
-  reifyView,
+  reifySparseView,
   releasePrecedenceKey,
   resolveTheory,
   resolveSparsePatch,
@@ -31,9 +31,8 @@ import {
   type ContentDigest,
   type ExactPatchRef,
   type Mission,
-  type NodeId,
-  type ResolvedGraph,
   type PatchContent,
+  type ResolvedGraph,
   type SparsePatchBundle,
   type ReifiedMission,
   type ReifiedMissionOrigin,
@@ -49,53 +48,88 @@ import { object, parsePiSession } from "./sessions.js";
 import { validate, unpack, type ConfiguredTheory } from "./exchange.js";
 import type { Confirm, Host, HubOptions } from "./host.js";
 
-/**
- * One Mission's map as a standalone Patch: its targets and their prerequisites, flattened so
- * the release carries that map alone whatever Patches it was learnt from, and offering the
- * Mission to whoever opens it.
- */
+/** Package a Mission's cone while keeping its contributing bases at their exact revisions. */
 export async function missionBundle(
-  graph: ResolvedGraph,
+  { graph, patches }: Pick<Awaited<ReturnType<ProfileDirectory["read"]>>, "graph" | "patches">,
   mission: Mission,
   title: string,
   origin?: ReifiedMissionOrigin,
 ) {
-  const cone = selectGraph(graph, { cone: { targets: mission.targets.map(({ node }) => node) } });
+  const targetNodes = mission.targets.map(({ node }) => node);
+  const cone = selectGraph(graph, { cone: { targets: targetNodes } });
   if (!cone.nodes.length) throw new Error("This Mission has no map yet");
-  // Flattened: the link carries the Mission's map alone, whatever Patches it was learnt from.
-  const reified = reifyView(cone, {
-    metadata: { properties: { "patch:title": title, "patch:description": mission.statement }, citations: [] },
-  });
-  const provenance = reified.metadata.citations.find((citation) => citation.kind === "reified_from");
-  const mapped = new Map<NodeId, NodeId>(
-    provenance?.kind === "reified_from" ? provenance.entities.nodes.map(({ source, target }) => [source, target]) : [],
+  const store = bundleStore(patches);
+  const { nodes, edges, materials, metadataSets, metadataProperties } = cone.provenance;
+  const contributing = new Set(
+    [
+      ...nodes,
+      ...edges,
+      ...materials,
+      ...metadataSets,
+      ...metadataProperties.flatMap(([, p]) => Object.entries(p)),
+    ].flatMap(([, chain]) => chain.map(({ patch }) => exactPatchRefKey(patch))),
   );
-  const node = (id: NodeId) => mapped.get(id) ?? id;
-  const guidance = mission.guidance && relocateGuidance(mission.guidance, node);
-  const assessment = mission.assessment && relocateGuidance(mission.assessment, node);
+  // A direct base also stands for the contributions of its transitive bases.
+  const relevant = new Map<string, boolean>();
+  const contributes = (ref: ExactPatchRef): boolean => {
+    const key = exactPatchRefKey(ref);
+    const prior = relevant.get(key);
+    if (prior !== undefined) return prior;
+    const result = contributing.has(key) || store.manifests.get(ref.digest)?.bases.some(contributes) === true;
+    relevant.set(key, result);
+    return result;
+  };
+  const bases = store.manifests.get(graph.terminal.digest)?.bases.filter(contributes) ?? [];
+  const metadata = { properties: { "patch:title": title, "patch:description": mission.statement }, citations: [] };
+  // Full readings can omit lookup directories. Rebuild them from the authored pages
+  // when those pages suffice, checking the packed revision before it can supply any chunk.
+  for (const digest of new Set(graph.patchOrder.map((ref) => ref.digest))) {
+    const manifest = store.manifests.get(digest);
+    if (!manifest?.metadataSetIndex.some(([, root]) => !store.chunks.has(root))) continue;
+    const missing = Symbol();
+    try {
+      const content = await indexedPatchContentAsync(manifest, async (d) => {
+        const chunk = store.chunks.get(d);
+        if (!chunk) throw missing;
+        return chunk;
+      });
+      const rebuilt = new PackedPatches();
+      if (rebuilt.add(content) !== digest) throw new Error("Noncanonical Patch revision: " + digest);
+      for (const [d, chunk] of rebuilt.chunks) store.chunks.set(d, chunk);
+    } catch (error) {
+      if (error !== missing) throw error;
+    }
+  }
+  const reified = await reifySparseView(
+    cone,
+    { metadata },
+    {
+      bundle: { terminal: graph.terminal, store },
+      bases,
+      take: {
+        kind: "only",
+        nodes: cone.nodes.map(({ id }) => id),
+        edges: cone.edges.map(({ id }) => id),
+        materials: cone.materials.map(({ id, playground }) => ({ id, playground })),
+      },
+    },
+  );
   // The Hub offers this to whoever opens the link as a Mission they can start.
   const suggestion: ReifiedMission = {
     id: randomUUID(),
     preselected: true,
     statement: mission.statement,
     shortName: title,
-    targetNodes: mission.targets.map((target) => node(target.node)),
-    ...(guidance?.length ? { guidance } : {}),
-    ...(assessment?.length ? { assessment } : {}),
+    targetNodes,
+    ...(mission.guidance?.length ? { guidance: mission.guidance } : {}),
+    ...(mission.assessment?.length ? { assessment: mission.assessment } : {}),
     ...(origin === undefined ? {} : { origin }),
   };
   const content: PatchContent = {
     ...reified,
-    metadata: withReifiedMissions(
-      {
-        ...reified.metadata,
-        // The Hub records graph provenance itself and refuses it from a client.
-        citations: reified.metadata.citations.filter((citation) => citation.kind !== "reified_from"),
-      },
-      [suggestion],
-    ),
+    // The wire carries the retained refs and offers the Mission without the private source graph.
+    metadata: withReifiedMissions(metadata, [suggestion]),
   };
-  const store = new PackedPatches();
   const terminal = { identity: `patch-${randomUUID()}` as const, digest: store.add(content) };
   const bundle = await extractSparseClosure(terminal, store, { completeTerminal: true });
   return { bundle, skills: cone.nodes.length };
@@ -442,7 +476,7 @@ export function connectHub(
       if (!revision) throw new Error("Unknown Mission");
       const { entry, position } = revision;
       const { mission } = entry;
-      const { bundle, skills } = await missionBundle(current.graph, mission, title, {
+      const { bundle, skills } = await missionBundle(current, mission, title, {
         missionId: mission.id,
         logEntryId: entry.id,
         logPosition: position,
