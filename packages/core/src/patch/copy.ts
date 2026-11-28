@@ -53,7 +53,45 @@ export function namespaceCapture(graph: ResolvedGraph, delta: SemanticDelta, ins
     })),
   };
   const materialTargets = new Map(entities.materials.map(({ source, target }) => [source, target]));
-  const operations = delta.operations.map((operation): SemanticOperation => {
+  const operations = relocateOperations(delta, node, { edge, metadata, materialId, tagName, materialTargets });
+  operations.push({
+    kind: "define-tag",
+    tag: {
+      name: instanceId,
+      nodes: entities.nodes.map(({ target }) => target),
+      edges: entities.edges.map(({ target }) => target),
+      metadataSets: entities.metadataSets.map(({ target }) => target),
+    },
+  });
+  return {
+    instanceId,
+    delta: { operations },
+    entities,
+    tags: [...tagNames].map(([source, target]) => ({ source, target })),
+  };
+}
+
+const identity = <T>(value: T) => value;
+
+/** Reuse the typed reference rewrite for an instance copy or a Node-only capture relocation. */
+export function relocateOperations(
+  delta: SemanticDelta,
+  node: (id: NodeId) => NodeId,
+  {
+    edge = identity<EdgeId>,
+    metadata = identity<MetadataSetId>,
+    materialId = identity<string>,
+    tagName = identity<string>,
+    materialTargets,
+  }: {
+    edge?: (id: EdgeId) => EdgeId;
+    metadata?: (id: MetadataSetId) => MetadataSetId;
+    materialId?: (id: string) => string;
+    tagName?: (name: string) => string;
+    materialTargets?: ReadonlyMap<string, string>;
+  } = {},
+): SemanticOperation[] {
+  return delta.operations.map((operation): SemanticOperation => {
     switch (operation.kind) {
       case "add-node":
         return { kind: operation.kind, node: { ...operation.node, id: node(operation.node.id) } };
@@ -68,6 +106,7 @@ export function namespaceCapture(graph: ResolvedGraph, delta: SemanticDelta, ins
           },
         };
       case "add-material":
+      case "edit-material":
         return {
           kind: operation.kind,
           material: {
@@ -76,7 +115,7 @@ export function namespaceCapture(graph: ResolvedGraph, delta: SemanticDelta, ins
             about: operation.material.about.map(node),
             ...(operation.material.dependsOn && {
               dependsOn: operation.material.dependsOn.map((ref) => {
-                const target = materialTargets.get(materialKey(ref));
+                const target = materialTargets?.get(materialKey(ref));
                 if (target === undefined) return ref;
                 const [playground, id]: [string, string] = JSON.parse(target);
                 return { playground, id };
@@ -138,22 +177,8 @@ export function namespaceCapture(graph: ResolvedGraph, delta: SemanticDelta, ins
           },
         };
       default:
-        throw new Error("A fully flattened copy cannot contain masks or Material edits");
+        // Exact masks refer to the source operation, whose identity is immutable.
+        return operation;
     }
   });
-  operations.push({
-    kind: "define-tag",
-    tag: {
-      name: instanceId,
-      nodes: entities.nodes.map(({ target }) => target),
-      edges: entities.edges.map(({ target }) => target),
-      metadataSets: entities.metadataSets.map(({ target }) => target),
-    },
-  });
-  return {
-    instanceId,
-    delta: { operations },
-    entities,
-    tags: [...tagNames].map(([source, target]) => ({ source, target })),
-  };
 }

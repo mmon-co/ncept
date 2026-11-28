@@ -1,4 +1,4 @@
-import { namespaceCapture, type PatchInstanceId, type PatchCopy } from "./copy.js";
+import { namespaceCapture, relocateOperations, type PatchInstanceId, type PatchCopy } from "./copy.js";
 import { canonicalJson } from "../digest.js";
 import { PatchCompileError } from "./errors.js";
 import {
@@ -30,6 +30,7 @@ import type {
   ExactPatchRef,
   MetadataSet,
   MetadataSetId,
+  NodeId,
   PatchContent,
   PatchRevision,
   ReificationTarget,
@@ -455,6 +456,33 @@ function capture(
           },
         },
       ],
+    },
+  };
+}
+
+/** Relocate only the Nodes authored by this capture, after its exact base takes are fixed. */
+export function relocateReifiedNodes(content: PatchContent, node: (id: NodeId) => NodeId): PatchContent {
+  const moves = new Map(
+    content.delta.operations.flatMap((op) => {
+      if (op.kind !== "add-node") return [];
+      const target = node(op.node.id);
+      return target === op.node.id ? [] : [[op.node.id, target] as const];
+    }),
+  );
+  if (moves.size === 0) return content;
+  const relocate = (id: NodeId) => moves.get(id) ?? id;
+  return {
+    ...content,
+    delta: { operations: relocateOperations(content.delta, relocate) },
+    metadata: {
+      ...content.metadata,
+      citations: content.metadata.citations.map((citation, index, citations) => {
+        if (index !== citations.length - 1 || citation.kind !== "reified_from") return citation;
+        const nodes = citation.entities.nodes.map(({ source, target }) => ({ source, target: relocate(target) }));
+        if (new Set(nodes.map(({ target }) => target)).size !== nodes.length)
+          throw new PatchCompileError("duplicate-entity", "Two selected Nodes would have the same capture identity");
+        return { ...citation, entities: { ...citation.entities, nodes } };
+      }),
     },
   };
 }
