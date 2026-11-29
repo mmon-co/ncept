@@ -149,35 +149,74 @@ export async function selfAdoptionFixture() {
 }
 
 if (import.meta.main) {
+  // Labeled checkpoints so a driver can observe each case without reading the test.
   const fixture = await selfAdoptionFixture();
-  try {
-    const { host, release } = await fixture.share("writer", "publisher");
-    const { host: unrecognized } = await fixture.open("unrecognized");
-    try {
-      await unrecognized.hub.pull(release.url);
-    } catch (error) {
-      console.log(String(error));
-    }
-    await fixture.credentials("unrecognized", "publisher");
-    await unrecognized.hub.pull(release.url);
-    await host.hub.pull(release.url);
-    await fixture.credentials("writer");
-    const reopened = await openHost(fixture.options("writer"));
-    const archive = await reopened.profile.pack();
-    const moved = await unpackDirectory(archive, fixture.options("moved").profileDir, [defaultTheory]);
-    const { manifest, graph } = await moved.read();
-    console.log(
-      JSON.stringify(
-        {
-          nodeNamespaces: manifest.nodeNamespaces,
-          nodes: graph.nodes,
-          edges: graph.edges,
-          adopted: (await reopened.missions.list()).find(({ mission }) => mission.source)?.mission,
-        },
-        null,
-        2,
+  const { readdir, readFile } = await import("node:fs/promises");
+  const files = async (dir: string) =>
+    new Map(
+      await Promise.all(
+        (await readdir(dir, { recursive: true, withFileTypes: true }))
+          .filter((entry) => entry.isFile())
+          .map(
+            async (entry) =>
+              [
+                join(entry.parentPath, entry.name),
+                (await readFile(join(entry.parentPath, entry.name))).toString("base64"),
+              ] as const,
+          ),
       ),
     );
+  const same = (a: Map<string, string>, b: Map<string, string>) =>
+    a.size === b.size && [...a].every(([path, bytes]) => b.get(path) === bytes);
+  const refusal = (pull: Promise<unknown>) =>
+    pull.then(
+      () => "adopted",
+      (error: unknown) => String(error),
+    );
+  async function checkpoint(label: string, name: string) {
+    const host = await openHost(fixture.options(name));
+    const { manifest, graph } = await host.profile.read();
+    const mission = (await host.missions.list()).find(({ mission }) => mission.source)?.mission;
+    console.log(
+      label +
+        ": " +
+        JSON.stringify({
+          nodeNamespaces: manifest.nodeNamespaces,
+          nodes: graph.nodes.map(({ id }) => id).sort(),
+          edges: graph.edges,
+          missionTargets: mission?.targets.map(({ node }) => node),
+          guidanceNodes: mission?.guidance?.flatMap(({ nodes }) => nodes ?? []),
+        }),
+    );
+    return host;
+  }
+  try {
+    const { host, release } = await fixture.share("writer", "publisher");
+    const { host: reader } = await fixture.open("reader");
+    const before = await files(reader.profile.dir);
+    console.log("anonymous own release: " + (await refusal(reader.hub.pull(release.url))));
+    console.log("  profile byte-identical: " + same(before, await files(reader.profile.dir)));
+    await fixture.releaseContent("patch-stranger", fixture.stranger);
+    console.log("stranger release: " + (await refusal(reader.hub.pull("patch-stranger@0.1.0"))));
+    console.log("  profile byte-identical: " + same(before, await files(reader.profile.dir)));
+    await fixture.credentials("reader", "publisher");
+    await reader.hub.pull(release.url);
+    await checkpoint("reader after publisher sign-in retry", "reader");
+    await host.hub.pull(release.url);
+    await checkpoint("writer signed in", "writer");
+    await fixture.credentials("writer");
+    const signedOut = await checkpoint("writer signed out", "writer");
+    await unpackDirectory(await signedOut.profile.pack(), fixture.options("moved").profileDir, [defaultTheory]);
+    await checkpoint("tar unpacked into a fresh Profile", "moved");
+    const { release: other } = await fixture.share("other", "other");
+    await fixture.credentials("writer", "other");
+    const swapped = await checkpoint("writer signed in as another account", "writer");
+    await swapped.hub.pull(other.url);
+    await swapped.hub.pull("patch-retained-beat@0.1.0");
+    await checkpoint("writer after adopting the other account's and a retained release", "writer");
+    const { host: anonymous } = await fixture.open("anonymous", fixture.noEdge);
+    await anonymous.hub.pull(release.url);
+    await checkpoint("unknown namespace, no Edge conflict", "anonymous");
   } finally {
     await fixture.close();
   }
