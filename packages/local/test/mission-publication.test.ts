@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -11,63 +11,14 @@ import {
   composePatch,
   emptyPatch,
   latestMissionRevision,
-  isContentDigest,
-  isPatchId,
-  relocateReifiedNodes,
-  relocateMissionSuggestions,
-  sparseStoreFromContents,
-  verifySparseBundle,
-  type ExactPatchRef,
-  type NodeId,
   MISSION_SUGGESTIONS_PROPERTY,
   withPatchMissionPointers,
   type Mission,
 } from "@mmon-co/ncept-core";
 import { defaultTheory, DEFAULT_THEORY_REQUIREMENT } from "@mmon-co/ncept-default-theory";
-import { Server } from "@modelcontextprotocol/sdk/server/index.js";
-import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
-import { CallToolRequestSchema } from "@modelcontextprotocol/sdk/types.js";
-import { init, openHost, type Confirm } from "../src";
-
-// Keep the test at the local Host boundary; the loopback Hub records and serves release bundles.
-async function hubRequest(
-  request: Request,
-  capture: (ref: ExactPatchRef, bundle: unknown) => object | Promise<object>,
-) {
-  const server = new Server({ name: "test Hub", version: "1" }, { capabilities: { tools: {} } });
-  server.setRequestHandler(CallToolRequestSchema, async ({ params }) => {
-    if (params.name === "capture") {
-      const bundle = params.arguments?.bundle;
-      const ref = bundle && typeof bundle === "object" && "terminal" in bundle ? bundle.terminal : undefined;
-      if (
-        !ref ||
-        typeof ref !== "object" ||
-        !("identity" in ref) ||
-        !("digest" in ref) ||
-        !isPatchId(ref.identity) ||
-        !isContentDigest(ref.digest)
-      )
-        throw new Error("Missing capture terminal");
-      return {
-        content: [
-          {
-            type: "text" as const,
-            text: JSON.stringify(await capture({ identity: ref.identity, digest: ref.digest }, bundle)),
-          },
-        ],
-      };
-    }
-    if (params.name !== "name" && params.name !== "publish") throw new Error("Unexpected Hub tool");
-    return { content: [{ type: "text" as const, text: "{}" }] };
-  });
-  const transport = new WebStandardStreamableHTTPServerTransport({ enableJsonResponse: true });
-  await server.connect(transport);
-  try {
-    return await transport.handleRequest(request);
-  } finally {
-    await server.close();
-  }
-}
+import { init, openHost, openLearningReader, unpackDirectory, type Confirm } from "../src";
+import { selfAdoptionFixture } from "./fixtures/self-adoption";
+import { hubRequest } from "./fixtures/scripted-hub";
 
 test("local publication freezes a Profile Mission and pull adopts the public definition exactly once", async () => {
   const root = await mkdtemp(join(tmpdir(), "concept-mission-publication-"));
@@ -197,111 +148,82 @@ test("local publication freezes a Profile Mission and pull adopts the public def
 });
 
 test("a local publisher reads their adopted Mission release under the Notebook's own Node names", async () => {
-  const root = await mkdtemp(join(tmpdir(), "concept-self-adoption-"));
-  const namespace = `node-${"a".repeat(64)}-` as const;
-  const qualified = (id: NodeId): NodeId => `${namespace}${id.slice("node-".length)}`;
-  const prerequisite = "node-steady";
-  const target = "node-pattern";
-  const content = composePatch(emptyPatch(), [
-    { kind: "add-node", node: { id: prerequisite } },
-    { kind: "add-node", node: { id: target } },
-    { kind: "add-edge", edge: { id: "edge-beat", from: prerequisite, to: target } },
-  ]);
-  const bundles = new Map<string, unknown>();
-  const site = Bun.serve({
-    hostname: "127.0.0.1",
-    port: 0,
-    fetch(request) {
-      const { pathname } = new URL(request.url);
-      const bearer = request.headers.get("Authorization");
-      if (pathname === "/mcp") {
-        if (bearer !== "Bearer writer") return new Response(null, { status: 401 });
-        return hubRequest(request, async (draft, supplied) => {
-          const { completeContents } = await verifySparseBundle(supplied, { completeTerminal: true });
-          const original = completeContents.get(draft.digest);
-          if (!original) throw new Error("Missing Mission capture");
-          const relocated = relocateReifiedNodes(original, qualified);
-          const published = { ...relocated, metadata: relocateMissionSuggestions(relocated.metadata, qualified) };
-          const { ref } = candidateRevision("patch-published-beat", published);
-          bundles.set(ref.identity, await extractSparseClosure(ref, sparseStoreFromContents([published])));
-          return { ref, nodeNamespace: namespace };
-        });
-      }
-      const [, patchId, version] = /^\/hub\/v1\/releases\/([^/]+)\/([^/]+)$/.exec(pathname) ?? [];
-      const bundle = patchId && bundles.get(patchId);
-      if (!bundle) return new Response(null, { status: 404 });
-      // The writer has already learned its namespace from capture. Only the reader gets it here.
-      if (bearer === "Bearer writer") return new Response(null, { status: 401 });
-      return Response.json({
-        patchId,
-        version,
-        bundle,
-        theoryRequirement: DEFAULT_THEORY_REQUIREMENT,
-        baseTheoryRequirements: [],
-        ...(bearer === "Bearer reader" && { nodeNamespace: namespace }),
-      });
-    },
-  });
-  const options = (name: string) => ({
-    profileDir: join(root, name),
-    theories: [defaultTheory],
-    model: async () => {
-      throw new Error("Mission sharing and adoption need no model");
-    },
-    confirm: async () => true,
-    hub: { url: site.url.origin, credentialsFile: join(root, `${name}.json`) },
-  });
-  async function open(name: string, patch: typeof content, token?: string) {
-    const config = options(name);
-    if (token)
-      await writeFile(
-        config.hub.credentialsFile,
-        JSON.stringify({ [site.url.origin + "/mcp"]: { tokens: { access_token: token, token_type: "Bearer" } } }),
-      );
-    await init(config.profileDir);
-    const host = await openHost(config);
-    const personal = await host.profile.addRevision("patch-personal", patch);
-    await host.profile.setPersonal(personal);
-    return { host, personal };
-  }
+  const fixture = await selfAdoptionFixture();
+  const { options, credentials, open, share, namespace, otherNamespace, qualified, prerequisite, target, edge } =
+    fixture;
   try {
-    const { host: writer, personal } = await open("writer", content, "writer");
-    const mission: Mission = {
-      id: "mission-beat",
-      statement: "Clap a short pattern",
-      priority: 1,
-      targets: [{ node: target, provenance: personal }],
-      guidance: [{ text: "Start slowly.", mode: "append", nodes: [target] }],
+    const { host: writer, mission, release } = await share("writer", "publisher");
+    expect((await writer.profile.read()).manifest.nodeNamespaces).toEqual([namespace]);
+    const { host: reader } = await open("reader");
+    const snapshot = async () => {
+      const dir = reader.profile.dir;
+      return new Map(
+        await Promise.all(
+          (await readdir(dir, { recursive: true, withFileTypes: true }))
+            .filter((entry) => entry.isFile())
+            .map(async (entry) => {
+              const file = join(entry.parentPath, entry.name);
+              return [file, await readFile(file)] as const;
+            }),
+        ),
+      );
     };
-    await writer.missions.create(mission);
-    const release = await writer.hub.share({ mission: mission.id, title: "Clapping patterns", signIn: false });
-    const { host: reader } = await open("reader", content, "reader");
-    for (const [name, host] of [
-      ["writer", writer],
-      ["reader", reader],
-    ] as const) {
-      await host.hub.pull(release.url);
-      const reopened = await openHost(options(name));
-      const { graph } = await reopened.profile.read();
+    const before = await snapshot();
+    const ownRefusal = await reader.hub.pull(release.url).catch((error: unknown) => error);
+    expect(ownRefusal).toMatchObject({
+      message:
+        "Cannot adopt Hub release: edge 'edge-beat' cannot change endpoints. If this is your release, sign in as its publisher and retry.",
+    });
+    expect(await snapshot()).toEqual(before);
+    await fixture.releaseContent("patch-stranger", fixture.stranger);
+    const strangerRefusal = await reader.hub.pull("patch-stranger@0.1.0").catch((error: unknown) => error);
+    expect(strangerRefusal).toMatchObject({
+      message: "Cannot adopt Hub release: edge 'edge-beat' cannot change endpoints.",
+    });
+    expect(await snapshot()).toEqual(before);
+
+    await credentials("reader", "publisher");
+    await reader.hub.pull(release.url);
+    expect((await reader.profile.read()).manifest.nodeNamespaces).toEqual([namespace]);
+    await writer.hub.pull(release.url);
+    await credentials("writer");
+    const readNotebook = async (name: string) =>
+      (await openLearningReader(options(name).profileDir, [defaultTheory])).reading();
+    const assertRelative = async (name: string) => {
+      const { graph } = await readNotebook(name);
       expect(graph.nodes.map(({ id }) => id).sort()).toEqual([target, prerequisite]);
-      expect(graph.edges).toEqual([{ id: "edge-beat", from: prerequisite, to: target }]);
-      const imported = (await reopened.missions.list()).find(({ mission }) => mission.source)?.mission;
+      expect(graph.edges).toEqual([edge]);
+      const reopened = await openHost(options(name));
+      const imported = (await reopened.missions.list()).find(
+        ({ mission }) => mission.source?.patch.identity === release.ref.identity,
+      )?.mission;
       expect(imported?.targets).toEqual([{ node: target, provenance: release.ref }]);
       expect(imported?.guidance).toEqual(mission.guidance);
-    }
-    // This Notebook already has the short Node but has never charted the published Edge.
-    const { host: anonymous } = await open(
-      "anonymous",
-      composePatch(emptyPatch(), [{ kind: "add-node", node: { id: target } }]),
-    );
+      return reopened;
+    };
+    await assertRelative("reader");
+    const signedOut = await assertRelative("writer");
+    const archive = await signedOut.profile.pack();
+    await unpackDirectory(archive, options("moved").profileDir, [defaultTheory]);
+    await assertRelative("moved");
+
+    const { release: otherRelease } = await share("other", "other");
+    await credentials("writer", "other");
+    const changedAccount = await assertRelative("writer");
+    await changedAccount.hub.pull(otherRelease.url);
+    await changedAccount.hub.pull("patch-retained-beat@0.1.0");
+    expect((await changedAccount.profile.read()).manifest.nodeNamespaces).toEqual([namespace, otherNamespace]);
+    await assertRelative("writer");
+
+    const { host: anonymous } = await open("anonymous", fixture.noEdge);
     await anonymous.hub.pull(release.url);
-    const { graph } = await anonymous.profile.read();
+    const { graph, manifest } = await anonymous.profile.read();
+    expect(manifest.nodeNamespaces).toBeUndefined();
     expect(graph.nodes.map(({ id }) => id).sort()).toEqual([qualified(target), qualified(prerequisite), target]);
     expect((await anonymous.missions.list())[0]?.mission.targets).toEqual([
       { node: qualified(target), provenance: release.ref },
     ]);
   } finally {
-    await site.stop(true);
-    await rm(root, { recursive: true, force: true });
+    await fixture.close();
   }
 });
