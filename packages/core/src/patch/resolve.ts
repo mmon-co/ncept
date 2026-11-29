@@ -26,7 +26,7 @@ import {
   sameMetadataSubjects,
   validateMetadataProperties,
 } from "./metadata.js";
-import { PatchCompileError, StaleMaskTargetError } from "./errors.js";
+import { EdgeEndpointConflict, PatchCompileError, StaleMaskTargetError } from "./errors.js";
 import type {
   BaseRef,
   ClosedPatchBundle,
@@ -1003,8 +1003,8 @@ function resolveOrdered(
       removedEdges.add(id);
       continue;
     }
-    if (active.some(({ value }) => value.from !== first.value.from || value.to !== first.value.to))
-      throw new PatchCompileError("incompatible-contribution", `edge '${id}' cannot change endpoints`);
+    const conflict = active.find(({ value }) => value.from !== first.value.from || value.to !== first.value.to);
+    if (conflict) throw new EdgeEndpointConflict(first.value, conflict.value);
     edges.set(id, last.value);
     edgeProvenance.set(
       id,

@@ -1,5 +1,7 @@
 import type { ExactPatchRef, NodeId, PatchId } from "./model.js";
 
+export type NodeNamespace = `node-${string}-`;
+
 /**
  * How a principal's own published Nodes read inside one of its Notebooks. Capture names a
  * Notebook's Node `node-x` from outside as `<namespace>x`; inside that principal's Notebook the
@@ -26,22 +28,22 @@ export function notebookBaseSelection(bases: readonly ExactPatchRef[], aliases: 
 }
 
 /**
- * Aliases for a Notebook of the principal whose Node namespace is `namespace` (`node-<key>-`).
+ * Aliases for a Notebook with one or more publisher Node namespaces (`node-<key>-`).
  * `own` lists the Node IDs the Notebook's own delta declares with `add-node`; `baseDeclared` the
- * Node IDs any base in the resolution declares. Pass no namespace when the principal has none
- * (the official publisher, or a local host that hasn't learned its namespace).
+ * Node IDs any base in the resolution declares.
  */
 export function notebookNodeAliases(
-  namespace: `node-${string}-` | undefined,
+  namespace: NodeNamespace | readonly NodeNamespace[] | undefined,
   own: Iterable<NodeId>,
   baseDeclared: Iterable<NodeId>,
 ): NodeAliases {
-  if (namespace === undefined) return NO_NODE_ALIASES;
+  const namespaces = typeof namespace === "string" ? [namespace] : (namespace ?? []);
+  if (!namespaces.length) return NO_NODE_ALIASES;
   const declared = new Set(baseDeclared);
   const aliases = new Map<NodeId, NodeId>();
   for (const id of own) {
-    if (id.startsWith(namespace) || declared.has(id)) continue;
-    aliases.set(`${namespace}${id.slice("node-".length)}`, id);
+    if (declared.has(id) || namespaces.some((prefix) => id.startsWith(prefix))) continue;
+    for (const prefix of namespaces) aliases.set(`${prefix}${id.slice("node-".length)}`, id);
   }
   return aliases;
 }

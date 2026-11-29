@@ -4,7 +4,6 @@ import { randomUUID } from "node:crypto";
 import { lock, lockSync } from "proper-lockfile";
 import {
   attachmentDigest,
-  verifySparseBundle,
   type SparsePatchBundle,
   candidateRevision,
   emptyPatch,
@@ -12,6 +11,8 @@ import {
   mergeProfileLogs,
   PERSONAL_PATCH_ID,
   resolveTheory,
+  sameExactPatchRef,
+  type NodeNamespace,
   type ContentDigest,
   type ExactPatchRef,
   type PatchContent,
@@ -48,8 +49,6 @@ import {
 
 import { PackedPatches, packedFiles } from "./packed.js";
 
-import { readHubNodeNamespace } from "./hub-auth.js";
-import type { HubOptions } from "./host.js";
 function existsError(error: unknown): boolean {
   return error instanceof Error && "code" in error && error.code === "EEXIST";
 }
@@ -149,7 +148,14 @@ export interface ProfileDirectory {
   /** A conditional append checks the current Profile while holding its write lock. */
   appendLog(entries: readonly ProfileLogEntry[], accept?: (current: ValidatedProfile) => boolean): Promise<void>;
   addRevision(identity: PatchId, content: PatchContent): Promise<ExactPatchRef>;
-  addSparseClosure(bundle: SparsePatchBundle): Promise<void>;
+  rememberNodeNamespace(namespace: NodeNamespace): Promise<void>;
+  adopt(input: {
+    readonly prior: ExactPatchRef;
+    readonly content: PatchContent;
+    readonly bundles: readonly SparsePatchBundle[];
+    readonly blobs: ReadonlyMap<ContentDigest, Uint8Array>;
+    readonly namespace: NodeNamespace | undefined;
+  }): Promise<ValidatedProfile>;
   setPersonal(ref: ExactPatchRef): Promise<void>;
   configure(options: InitOptions): Promise<void>;
   addBlob(bytes: Uint8Array): Promise<ContentDigest>;
@@ -158,6 +164,11 @@ export interface ProfileDirectory {
   writeSession(surface: string, session: PiSession, options: { trusted: boolean }): Promise<string>;
   pack(): Promise<Uint8Array>;
 }
+function withNodeNamespace(manifest: ProfileManifest, namespace?: NodeNamespace): ProfileManifest {
+  if (namespace === undefined || manifest.nodeNamespaces?.includes(namespace)) return manifest;
+  return { ...manifest, nodeNamespaces: [...(manifest.nodeNamespaces ?? []), namespace] };
+}
+
 async function locked<T>(dir: string, operation: () => Promise<T>): Promise<T> {
   let release: () => void | Promise<void>;
   try {
@@ -178,14 +189,13 @@ async function locked<T>(dir: string, operation: () => Promise<T>): Promise<T> {
 export async function openProfile(
   dir: string,
   theories: readonly ConfiguredTheory[],
-  options: { readOnly?: boolean; hub?: HubOptions } = {},
+  options: { readOnly?: boolean } = {},
 ): Promise<ProfileDirectory> {
   dir = resolve(dir);
-  const namespace = () => readHubNodeNamespace(options.hub);
   if (!options.readOnly)
     await locked(dir, async () => {
       const stored = await filesAt(dir);
-      const initial = await migrateProfileFiles(stored, theories, await namespace());
+      const initial = await migrateProfileFiles(stored, theories);
       const legacy = parseManifest(stored.get("profile.json")).format === 1;
       if (legacy)
         for (const folder of ["manifests", "chunks"]) {
@@ -233,10 +243,10 @@ export async function openProfile(
         // An older stored pin can migrate in memory without changing the live files.
       }
     }
-    return migrateProfileFiles(stored, theories, await namespace());
+    return migrateProfileFiles(stored, theories);
   }
   async function read(): Promise<ValidatedProfile> {
-    return validate(await files(), theories, await namespace());
+    return validate(await files(), theories);
   }
   async function manifestWith(change: Partial<ProfileManifest>): Promise<void> {
     const files = await filesAt(dir);
@@ -250,7 +260,7 @@ export async function openProfile(
       const path = "sessions/" + filename;
       if (!files.has(path)) files.set(path, await regular(dir, path));
     }
-    await validate(files, theories, await namespace());
+    await validate(files, theories);
     const bytes = files.get("profile.json");
     if (bytes) await atomic(dir, "profile.json", bytes);
   }
@@ -291,14 +301,36 @@ export async function openProfile(
         const parts = packedFiles(store);
         for (const [path, data] of parts) files.set(path, data);
         files.set("profile.json", jsonBytes({ ...parseManifest(files.get("profile.json")), personal: revision.ref }));
-        await validate(files, theories, await namespace());
+        await validate(files, theories);
         for (const [path, data] of parts) await immutable(dir, path, data);
         return revision.ref;
       }),
-    addSparseClosure: (bundle) =>
+    rememberNodeNamespace: (namespace) =>
       serial(async () => {
-        await verifySparseBundle(bundle);
-        for (const [path, data] of packedFiles(bundle)) await immutable(dir, path, data);
+        const current = (await read()).manifest;
+        const next = withNodeNamespace(current, namespace);
+        if (next !== current) await manifestWith(next);
+      }),
+    adopt: ({ prior, content, bundles, blobs, namespace }) =>
+      serial(async () => {
+        const files = await filesAt(dir);
+        const current = parseManifest(files.get("profile.json"));
+        if (!sameExactPatchRef(current.personal, prior))
+          throw new Error("Notebook changed while pulling; retry the pull");
+        const store = new PackedPatches();
+        for (const bundle of bundles) store.include(bundle);
+        const personal = { identity: prior.identity, digest: store.add(content) };
+        const next = withNodeNamespace({ ...current, format: 2, personal }, namespace);
+        const additions = packedFiles(store);
+        for (const [hash, bytes] of blobs) additions.set("blobs/" + hash, bytes);
+        for (const [path, bytes] of additions) if (!files.has(path)) files.set(path, bytes);
+        const manifest = jsonBytes(next);
+        files.set("profile.json", manifest);
+        // Resolve the entire candidate before persisting even immutable pieces of the release.
+        const candidate = await validate(files, theories);
+        for (const [path, bytes] of additions) await immutable(dir, path, bytes);
+        await atomic(dir, "profile.json", manifest);
+        return candidate;
       }),
     setPersonal: (personal) => serial(() => manifestWith({ personal })),
     configure: (options) => serial(() => manifestWith(options)),
@@ -322,7 +354,7 @@ export async function openProfile(
         await register(surface, filename, options);
         return filename;
       }),
-    pack: async () => pack(await files(), theories, await namespace()),
+    pack: async () => pack(await files(), theories),
   };
 }
 /** Unpack into a new Profile, leaving unrelated project files alone and never following links. */
@@ -330,10 +362,9 @@ export async function unpackDirectory(
   archive: Uint8Array,
   dir: string,
   theories: readonly ConfiguredTheory[],
-  hub?: HubOptions,
 ): Promise<ProfileDirectory> {
   dir = resolve(dir);
-  const files = await unpack(archive, theories, { cwd: dir, nodeNamespace: await readHubNodeNamespace(hub) });
+  const files = await unpack(archive, theories, { cwd: dir });
   await mkdir(dir, { recursive: true });
   // Exclusive creation of reserved directories avoids merging with old data or symlink trees.
   for (const folder of ["manifests", "chunks", "blobs", "sessions"]) await mkdir(join(dir, folder));
@@ -343,5 +374,5 @@ export async function unpackDirectory(
   const manifest = files.get("profile.json");
   if (manifest) await writeFile(join(dir, "profile.json"), manifest, { flag: "wx" });
   await mkdir(join(dir, "materials"), { recursive: true });
-  return openProfile(dir, theories, { hub });
+  return openProfile(dir, theories);
 }

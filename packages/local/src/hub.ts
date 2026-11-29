@@ -5,6 +5,7 @@ import { randomUUID } from "node:crypto";
 import metadata from "../package.json" with { type: "json" };
 import {
   attachmentDigest,
+  EdgeEndpointConflict,
   contentAttachments,
   extractSparseClosure,
   exactPatchRefKey,
@@ -40,16 +41,17 @@ import {
   type SparsePatchBundle,
   type ReifiedMission,
   type ReifiedMissionOrigin,
+  type StructureEdge,
   type TheoryRequirement,
 } from "@mmon-co/ncept-core";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { UnauthorizedError } from "@modelcontextprotocol/sdk/client/auth.js";
-import { hubBaseUrl, HubAuth, HubSignInRequired, readHubNodeNamespace } from "./hub-auth.js";
+import { hubBaseUrl, HubAuth, HubSignInRequired } from "./hub-auth.js";
 import { unpackDirectory, type ProfileDirectory } from "./directory.js";
 import { PackedPatches } from "./packed.js";
 import { object, parsePiSession } from "./sessions.js";
-import { validate, unpack, type ConfiguredTheory } from "./exchange.js";
+import { isNodeNamespace, validate, unpack, type ConfiguredTheory, type ValidatedProfile } from "./exchange.js";
 import type { Confirm, Host, HubOptions } from "./host.js";
 
 /** Package a Mission's cone while keeping its contributing bases at their exact revisions. */
@@ -232,6 +234,36 @@ function theoryRequirement(value: unknown): TheoryRequirement {
   return { theory: value.theory, range: value.range };
 }
 
+function couldBeOwnRelease(current: ValidatedProfile, conflict: EdgeEndpointConflict, incoming: ResolvedGraph) {
+  const ownNodes = new Set<NodeId>();
+  let ownEdge: StructureEdge | undefined;
+  for (const op of current.personal.delta.operations) {
+    if (op.kind === "add-node") ownNodes.add(op.node.id);
+    if (op.kind === "add-edge" && op.edge.id === conflict.first.id) ownEdge = op.edge;
+  }
+  const published = incoming.edges.find(({ id }) => id === conflict.first.id);
+  if (!ownEdge || !published) return false;
+  const same = (a: StructureEdge, b: StructureEdge) => a.from === b.from && a.to === b.to;
+  if (
+    !(same(ownEdge, conflict.first) && same(published, conflict.other)) &&
+    !(same(ownEdge, conflict.other) && same(published, conflict.first))
+  )
+    return false;
+  const missing = new Set<string>();
+  for (const [short, qualified] of [
+    [ownEdge.from, published.from],
+    [ownEdge.to, published.to],
+  ] as const) {
+    if (short === qualified) continue;
+    const suffix = short.slice("node-".length);
+    if (!ownNodes.has(short) || !qualified.endsWith(suffix)) return false;
+    const prefix = qualified.slice(0, qualified.length - suffix.length);
+    if (!isNodeNamespace(prefix) || current.manifest.nodeNamespaces?.includes(prefix)) return false;
+    missing.add(prefix);
+  }
+  return missing.size === 1;
+}
+
 export function connectHub(
   profile: ProfileDirectory,
   theories: readonly ConfiguredTheory[],
@@ -243,7 +275,7 @@ export function connectHub(
   const resource = base + "/mcp";
   const headers = { "User-Agent": options.userAgent ?? "@mmon-co/ncept-local/" + metadata.version };
   async function connected<T>(
-    operation: (call: <R>(name: string, args: Record<string, unknown>) => Promise<R>, provider: HubAuth) => Promise<T>,
+    operation: (call: <R>(name: string, args: Record<string, unknown>) => Promise<R>) => Promise<T>,
   ) {
     const provider = await HubAuth.open(resource, options);
     if (!provider.tokens()) throw new HubSignInRequired();
@@ -266,7 +298,7 @@ export function connectHub(
         if (result.isError) throw new Error(text || "Hub tool failed: " + name);
         const parsed: R = JSON.parse(text);
         return parsed;
-      }, provider);
+      });
     } finally {
       await client.close();
     }
@@ -301,7 +333,7 @@ export function connectHub(
       [...completeContents.values()].flatMap(contentAttachments).map((attachment) => [attachment.hash, attachment]),
     );
     const title = completeContents.get(bundle.terminal.digest)?.metadata.properties["patch:title"];
-    return connected(async (call, provider) => {
+    return connected(async (call) => {
       for (const [hash, attachment] of uploads) {
         // A complete revision can still come from a sparse reading that omitted some blobs.
         // Capture decides if the Hub can reuse those bytes or requires an upload.
@@ -309,9 +341,9 @@ export function connectHub(
         if (bytes) await upload(call, bytes, attachment.mediaType);
       }
       const captured = await call<{ ref: ExactPatchRef; nodeNamespace?: unknown }>("capture", { bundle });
-      await provider.rememberNodeNamespace(captured.nodeNamespace);
       await call("name", { patchId: captured.ref.identity, digest: captured.ref.digest, version });
       await call("publish", { patchId: captured.ref.identity, version, visibility });
+      if (isNodeNamespace(captured.nodeNamespace)) await profile.rememberNodeNamespace(captured.nodeNamespace);
       return {
         ref: captured.ref,
         version,
@@ -363,7 +395,7 @@ export function connectHub(
           throw new Error("Invalid Hub base Theory requirement");
         baseRequirements.set(key, theoryRequirement(declaration.requirement));
       }
-      if (signed?.ok) await provider?.rememberNodeNamespace(response.nodeNamespace);
+      const namespace = signed?.ok && isNodeNamespace(response.nodeNamespace) ? response.nodeNamespace : undefined;
       const current = await profile.read();
       const theory = resolveTheory(current.manifest.theory, theories);
       let reading = { bundle, graph };
@@ -399,16 +431,24 @@ export function connectHub(
         bases: [...personal.bases.filter((ref) => ref.identity !== adopted.identity), adopted],
       };
       const suggestions = readReifiedMissions(manifest, reading.graph);
-      let aliases = NO_NODE_ALIASES;
-      if (current.nodeNamespace && suggestions.length) {
-        const store = bundleStore(current.patches);
-        store.include(reading.bundle);
-        const terminal = { identity: current.manifest.personal.identity, digest: store.add(content) };
-        aliases = (await store.notebookSelection(terminal, current.nodeNamespace)).aliases ?? NO_NODE_ALIASES;
-      }
-      const node = (id: NodeId) => relativeNodeId(aliases, id);
+      const candidate = await profile
+        .adopt({
+          prior: current.manifest.personal,
+          content,
+          bundles: reading.bundle === bundle ? [bundle] : [bundle, reading.bundle],
+          blobs,
+          namespace,
+        })
+        .catch((error: unknown) => {
+          if (!(error instanceof EdgeEndpointConflict)) throw error;
+          const signIn = couldBeOwnRelease(current, error, reading.graph)
+            ? ". If this is your release, sign in as its publisher and retry."
+            : ".";
+          throw new Error("Cannot adopt Hub release: " + error.message + signIn, { cause: error });
+        });
+      const node = (id: NodeId) => relativeNodeId(candidate.selection.aliases ?? NO_NODE_ALIASES, id);
       const existing = new Set<string>();
-      for (const entry of current.log) {
+      for (const entry of candidate.log) {
         if (!isMissionRevision(entry)) continue;
         const source = entry.mission.source;
         if (source?.patch.identity === adopted.identity) existing.add(source.suggestionId);
@@ -440,11 +480,6 @@ export function connectHub(
             },
           });
       }
-      // Nothing touches the live head until every downloaded manifest, chunk and blob verifies.
-      for (const bytes of blobs.values()) await profile.addBlob(bytes);
-      await profile.addSparseClosure(bundle);
-      if (reading.bundle !== bundle) await profile.addSparseClosure(reading.bundle);
-      await profile.setPersonal(await profile.addRevision(current.manifest.personal.identity, content));
       for (const mission of selectedMissions) await createMission(mission);
       return adopted;
     },
@@ -556,8 +591,7 @@ export function connectHub(
         const download = await call<{ url: string }>("export_profile", {});
         return new Uint8Array(await (await fetched(download.url)).arrayBuffer());
       });
-      const nodeNamespace = await readHubNodeNamespace(options);
-      const imported = await validate(await unpack(archive, theories, { nodeNamespace }), theories, nodeNamespace);
+      const imported = await validate(await unpack(archive, theories), theories);
       const backup = profile.dir + ".backup-" + randomUUID();
       if (
         !(await confirm({
@@ -570,7 +604,7 @@ export function connectHub(
         return { missions: [], sessions: [] };
       const staging = await mkdtemp(join(dirname(profile.dir), "." + basename(profile.dir) + "-import-"));
       try {
-        await unpackDirectory(archive, staging, theories, options);
+        await unpackDirectory(archive, staging, theories);
         await rename(profile.dir, backup);
         try {
           await rename(staging, profile.dir);
@@ -583,7 +617,7 @@ export function connectHub(
       }
       // Relocate transcript headers from the staging directory to their final project.
       const { openProfile } = await import("./directory.js");
-      await openProfile(profile.dir, theories, { hub: options });
+      await openProfile(profile.dir, theories);
       return {
         missions: [
           ...new Set(

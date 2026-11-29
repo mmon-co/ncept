@@ -49,7 +49,6 @@ import type {
   Host,
   HostChatSetup,
   HostConfig,
-  HubOptions,
   HostSession,
   MissionReading,
   ModeSwitch,
@@ -170,8 +169,8 @@ function readMissions<S>(view: LearningView<S>, complete = false): readonly Miss
 }
 
 /** Read current learning state without day processing, receipts or model calls. */
-export async function openLearningReader<S>(profileDir: string, theories: readonly Theory<S>[], hub?: HubOptions) {
-  const profile = await openProfile(profileDir, theories, { readOnly: true, hub });
+export async function openLearningReader<S>(profileDir: string, theories: readonly Theory<S>[]) {
+  const profile = await openProfile(profileDir, theories, { readOnly: true });
   const settings = localSettings(await profile.read());
   const timezone = checkedTimezone(
     typeof settings.timezone === "string" ? settings.timezone : Intl.DateTimeFormat().resolvedOptions().timeZone,
@@ -964,7 +963,7 @@ export class LearningHost<S> {
   }
 }
 export async function openHost<S>(options: OpenHostOptions<S>): Promise<Host> {
-  const profile = await openProfile(options.profileDir, options.theories, { hub: options.hub });
+  const profile = await openProfile(options.profileDir, options.theories);
   const config = localSettings(await profile.read());
   const timezone = checkedTimezone(
     typeof config.timezone === "string" ? config.timezone : Intl.DateTimeFormat().resolvedOptions().timeZone,

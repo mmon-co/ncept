@@ -78,14 +78,7 @@ export interface HubBrowserSignIn {
   /** True once consent has been exchanged for locally stored Hub credentials. */
   poll(): Promise<boolean>;
 }
-export type NodeNamespace = `node-${string}-`;
-
-function isNodeNamespace(value: unknown): value is NodeNamespace {
-  return typeof value === "string" && /^node-[0-9a-f]{64}-$/.test(value);
-}
-
 interface Credentials {
-  nodeNamespace?: NodeNamespace;
   client?: OAuthClientInformationMixed;
   tokens?: OAuthTokens;
   redirect?: string;
@@ -103,12 +96,6 @@ async function load(path: string): Promise<StoredCredentials> {
     throw error;
   }
 }
-export async function readHubNodeNamespace(options: HubOptions = {}): Promise<NodeNamespace | undefined> {
-  const resource = hubBaseUrl(options.url) + "/mcp";
-  const entry = (await load(options.credentialsFile ?? credentialsPath()))[resource];
-  return entry?.tokens && isNodeNamespace(entry.nodeNamespace) ? entry.nodeNamespace : undefined;
-}
-
 /** Open `url` in the platform's default browser. */
 export async function browser(url: string): Promise<void> {
   const command = process.platform === "darwin" ? "open" : process.platform === "win32" ? "rundll32" : "xdg-open";
@@ -168,10 +155,6 @@ export class HubAuth implements OAuthClientProvider {
   tokens() {
     return this.credentials.tokens;
   }
-  async rememberNodeNamespace(value: unknown) {
-    if (this.tokens() && isNodeNamespace(value) && value !== this.credentials.nodeNamespace)
-      await this.save({ nodeNamespace: value });
-  }
   async saveTokens(tokens: OAuthTokens) {
     // Some issuers rotate refresh tokens; others omit one on refresh.
     await this.save({
@@ -204,7 +187,6 @@ export class HubAuth implements OAuthClientProvider {
     if (scope === "all" || scope === "verifier") this.verifier = undefined;
     if (scope === "all") this.credentials = {};
     else if (scope !== "verifier") delete this.credentials[scope];
-    if (scope === "tokens") delete this.credentials.nodeNamespace;
     await this.save({});
   }
   private async save(change: Partial<Credentials>) {
@@ -316,7 +298,7 @@ export class HubAuth implements OAuthClientProvider {
       if (!address || typeof address === "string") throw new Error("Cannot start sign-in callback");
       const redirect = "http://127.0.0.1:" + address.port + "/callback";
       // A fresh ephemeral callback must be registered, not silently reuse another redirect URI.
-      await this.save({ redirect, client: undefined, tokens: undefined, nodeNamespace: undefined });
+      await this.save({ redirect, client: undefined, tokens: undefined });
       this.authorize = (url) => this.openUrl(url.href);
       const metadata = new URL(this.resource.replace(/\/mcp$/, "/.well-known/oauth-protected-resource"));
       const result = await auth(this, { serverUrl: this.resource, resourceMetadataUrl: metadata, scope: scopes });
