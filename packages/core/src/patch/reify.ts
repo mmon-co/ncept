@@ -13,6 +13,7 @@ import { takeBase } from "./select.js";
 import { discoveryTags } from "./metadata.js";
 import { isGuidanceEntries, GUIDANCE_PROPERTIES } from "./guidance.js";
 import { CAPABILITY_PROPERTIES } from "./capabilities.js";
+import { NO_NODE_ALIASES, relativeNodeId, type NodeAliases } from "./node-aliases.js";
 import {
   provenanceOf,
   contributionKey,
@@ -121,7 +122,9 @@ function fromGraphs(
   view: SelectedGraph,
   graphs: ResolvedGraph[],
   closure: ReadonlyMap<string, RevisionHeader>,
+  aliases = NO_NODE_ALIASES,
 ): Inheritance {
+  const stored = new Map(Array.from(aliases, ([absolute, relative]) => [relative, absolute]));
   // Only compare real contributions to kept entities: the sparse planning graph may
   // contain anonymous MetadataSets whose sole purpose is to distinguish possible takes.
   const exposed = new Set<string>();
@@ -148,8 +151,10 @@ function fromGraphs(
   };
   for (const { provenance: base } of graphs) {
     const kept = view.provenance;
-    for (const { id } of view.nodes)
-      compare({ kind: "node", id }, provenanceOf(base.nodes, id), provenanceOf(kept.nodes, id));
+    for (const { id } of view.nodes) {
+      const absolute = stored.get(id) ?? id;
+      compare({ kind: "node", id: absolute }, provenanceOf(base.nodes, absolute), provenanceOf(kept.nodes, id));
+    }
     for (const { id } of view.edges)
       compare({ kind: "edge", id }, provenanceOf(base.edges, id), provenanceOf(kept.edges, id));
     for (const { id, playground } of view.materials) {
@@ -175,7 +180,7 @@ function fromGraphs(
   for (const graph of graphs)
     for (const tag of graph.tags) {
       const contributions = definedTags.get(tag.name) ?? [];
-      contributions.push(tag);
+      contributions.push(aliases.size ? { ...tag, nodes: tag.nodes.map((id) => relativeNodeId(aliases, id)) } : tag);
       definedTags.set(tag.name, contributions);
     }
   const generatedTags = new Set<string>();
@@ -192,16 +197,30 @@ function captureBase(
   base: ResolvedGraph,
   view: SelectedGraph,
   ops: readonly SemanticOperation[],
+  aliases: NodeAliases,
 ): PatchContent["bases"][number] {
+  const stored = new Map(Array.from(aliases, ([absolute, relative]) => [relative, absolute]));
+  const absolute = (id: NodeId) => stored.get(id) ?? id;
+  if (stored.size) ops = relocateOperations({ operations: ops }, absolute);
   const bare = base.terminal;
   const ids = <K extends string>(values: readonly { id: K }[]) => values.map((v) => v.id);
   const common = <T extends { id: string }>(a: readonly T[], b: readonly T[]) => {
     const keys = new Set(ids(b));
     return a.filter((x) => keys.has(x.id));
   };
-  const nodes = ids(common(base.nodes, view.nodes)),
+  const nodes = ids(
+      common(
+        base.nodes,
+        view.nodes.map(({ id }) => ({ id: absolute(id) })),
+      ),
+    ),
     edges = ids(common(base.edges, view.edges));
-  const viewSets = new Map(view.metadataSets.map((s) => [s.id, new Set(s.subjects.map((v) => canonicalJson(v)))]));
+  const viewSets = new Map(
+    view.metadataSets.map((s) => [
+      s.id,
+      new Set(s.subjects.map((v) => canonicalJson(v.kind === "node" ? { ...v, id: absolute(v.id) } : v))),
+    ]),
+  );
   const sets = common(base.metadataSets, view.metadataSets).map((s) => ({
     ...s,
     subjects: s.subjects.filter((v) => viewSets.get(s.id)?.has(canonicalJson(v))),
@@ -262,10 +281,17 @@ export function reifyView(
 export async function reifySparseView(
   view: SelectedGraph,
   target: ReificationTarget,
-  retained: { bundle: SparsePatchInput; bases: readonly ExactPatchRef[]; take?: BaseTake },
+  retained: {
+    bundle: SparsePatchInput;
+    bases: readonly ExactPatchRef[];
+    take?: BaseTake;
+    aliases?: NodeAliases;
+    preserveNodeIds?: true;
+  },
 ): Promise<PatchContent> {
   const input = sparseReader(retained.bundle);
   const { store } = input;
+  const { aliases = NO_NODE_ALIASES, preserveNodeIds } = retained;
   const terminal = await readSparseManifest(store, input.terminal);
   const bases = retainedRefs(view, { ref: input.terminal, bases: terminal.bases }, retained.bases);
   const closure = new Map<string, RevisionHeader>();
@@ -286,7 +312,15 @@ export async function reifySparseView(
           })),
         );
     }
-    return capture(view, target, fromGraphs(view, graphs, closure), undefined, taken);
+    return capture(
+      view,
+      target,
+      fromGraphs(view, graphs, closure, aliases),
+      undefined,
+      taken,
+      aliases,
+      preserveNodeIds,
+    );
   }
   const metadataSets = new Set(view.metadataSets.map((set) => set.id));
   for (const { identity, digest } of bases) {
@@ -298,7 +332,15 @@ export async function reifySparseView(
     });
     graphs.push(resolved.graph);
   }
-  return capture(view, target, fromGraphs(view, graphs, closure));
+  return capture(
+    view,
+    target,
+    fromGraphs(view, graphs, closure, aliases),
+    undefined,
+    undefined,
+    aliases,
+    preserveNodeIds,
+  );
 }
 
 function capture(
@@ -307,7 +349,11 @@ function capture(
   inherited: Inheritance,
   destination?: PatchInstanceId,
   bases?: PatchContent["bases"],
+  aliases = NO_NODE_ALIASES,
+  preserveNodeIds?: true,
 ): PatchContent {
+  // Scratch Notebooks need their local add-node to keep reading retained Nodes relatively.
+  const relative = new Set(preserveNodeIds ? aliases.values() : []);
   const masked = new Set(
     inherited.masks
       .filter((mask) => mask.property === undefined)
@@ -399,7 +445,7 @@ function capture(
   const operations: SemanticOperation[] = [
     ...inherited.masks.map((mask) => ({ kind: "mask-contribution" as const, mask })),
     ...view.nodes
-      .filter((node) => !inheritsEntity(provenanceOf(view.provenance.nodes, node.id)))
+      .filter((node) => relative.has(node.id) || !inheritsEntity(provenanceOf(view.provenance.nodes, node.id)))
       .map((node) => ({ kind: "add-node" as const, node })),
     ...view.edges
       .filter((edge) => !inheritsEntity(provenanceOf(view.provenance.edges, edge.id)))
@@ -433,7 +479,7 @@ function capture(
 
   const copy = typeof destination === "string" ? namespaceCapture(view, { operations }, destination) : undefined;
   return {
-    bases: bases ?? inherited.bases.map((graph) => captureBase(graph, view, operations)),
+    bases: bases ?? inherited.bases.map((graph) => captureBase(graph, view, operations, aliases)),
     delta: copy?.delta ?? { operations },
     metadata: {
       ...target.metadata,
@@ -461,14 +507,19 @@ function capture(
 }
 
 /** Relocate only the Nodes authored by this capture, after its exact base takes are fixed. */
-export function relocateReifiedNodes(content: PatchContent, node: (id: NodeId) => NodeId): PatchContent {
-  const moves = new Map(
-    content.delta.operations.flatMap((op) => {
+export function relocateReifiedNodes(
+  content: PatchContent,
+  node: (id: NodeId) => NodeId,
+  aliases = NO_NODE_ALIASES,
+): PatchContent {
+  const moves = new Map<NodeId, NodeId>([
+    ...Array.from(aliases, ([absolute, relative]) => [relative, absolute] as const),
+    ...content.delta.operations.flatMap((op) => {
       if (op.kind !== "add-node") return [];
       const target = node(op.node.id);
       return target === op.node.id ? [] : [[op.node.id, target] as const];
     }),
-  );
+  ]);
   if (moves.size === 0) return content;
   const relocate = (id: NodeId) => moves.get(id) ?? id;
   return {

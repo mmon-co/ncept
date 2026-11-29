@@ -159,19 +159,23 @@ export function withReifiedMissions(metadata: PatchMetadata, missions: readonly 
 /** Read published suggestions in the same Node vocabulary as the graph. */
 export function relocateMissionSuggestions(metadata: PatchMetadata, node: (id: NodeId) => NodeId): PatchMetadata {
   if (!(MISSION_SUGGESTIONS_PROPERTY in metadata.properties)) return metadata;
-  const scope = <T extends { readonly nodes?: readonly NodeId[] }>(entry: T): T =>
-    entry.nodes === undefined ? entry : { ...entry, nodes: entry.nodes.map(node) };
   return withReifiedMissions(
     metadata,
-    reifiedMissionDefinitions(metadata).map((mission) => ({
-      ...mission,
-      targetNodes: mission.targetNodes.map(node),
-      ...(mission.guidance && { guidance: relocateGuidance(mission.guidance, node) }),
-      ...(mission.assessment && { assessment: relocateGuidance(mission.assessment, node) }),
-      ...(mission.skills && { skills: mission.skills.map(scope) }),
-      ...(mission.tools && { tools: mission.tools.map(scope) }),
-    })),
+    reifiedMissionDefinitions(metadata).map((mission) => relocateMissionNodes(mission, node)),
   );
+}
+
+export function relocateMissionNodes(mission: ReifiedMission, node: (id: NodeId) => NodeId): ReifiedMission {
+  const scope = <T extends { readonly nodes?: readonly NodeId[] }>(entry: T): T =>
+    entry.nodes === undefined ? entry : { ...entry, nodes: entry.nodes.map(node) };
+  return {
+    ...mission,
+    targetNodes: mission.targetNodes.map(node),
+    ...(mission.guidance && { guidance: relocateGuidance(mission.guidance, node) }),
+    ...(mission.assessment && { assessment: relocateGuidance(mission.assessment, node) }),
+    ...(mission.skills && { skills: mission.skills.map(scope) }),
+    ...(mission.tools && { tools: mission.tools.map(scope) }),
+  };
 }
 
 /** Freeze the pointed definitions as of this log, preserving any already reified suggestions. */

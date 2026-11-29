@@ -331,7 +331,7 @@ export async function compileSparseGraphDiff(
   retractions: readonly string[] = [],
   selection?: PatchSelection,
   // New add-node operations can make additional aliases read relatively in the prospective Notebook.
-  prospectiveSelection = selection,
+  prospectiveSelection: PatchSelection | ((content: PatchContent) => Promise<PatchSelection>) | undefined = selection,
 ): Promise<CompiledGraphDiff & { readonly content: PatchContent }> {
   const { terminal } = input;
   const { store } = sparseReader(input);
@@ -357,7 +357,10 @@ export async function compileSparseGraphDiff(
     return {
       ...finishDiff(
         terminal,
-        await prospective(content, prospectiveSelection),
+        await prospective(
+          content,
+          typeof prospectiveSelection === "function" ? await prospectiveSelection(content) : prospectiveSelection,
+        ),
         operations,
         targets,
         citations,

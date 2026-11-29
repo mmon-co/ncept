@@ -3,6 +3,7 @@ export * from "./merkle.js";
 export {
   resolveSparsePatch,
   readSparseStructure,
+  readSparseManifest,
   sparseStoreFromBundle,
   sparseStoreFromContents,
   sparseStoreFromPacked,
@@ -28,6 +29,7 @@ export {
   resolvePatchBundleWithVariants,
   resolvePatchBundleWithVariant,
   notebookSelection,
+  orderRevisions,
   resolvePatchBundle,
   resolveAvailablePatchGraph,
 } from "./resolve.js";
@@ -35,6 +37,7 @@ export * from "./reify.js";
 export * from "./missions.js";
 export {
   relocateOperations,
+  relocateOperation,
   relocateBaseTake,
   unscopedCopyTagName,
   type PatchCopy,

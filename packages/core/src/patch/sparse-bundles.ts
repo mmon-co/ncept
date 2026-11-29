@@ -119,11 +119,16 @@ function hasTerminal(bundle: unknown): bundle is SparsePatchBundle {
 }
 
 /** Validate a sparse wire closure and resolve it under the same read options used to extract it. */
-export async function verifySparseBundle(bundle: unknown, options: SparseBundleOptions = {}) {
+export async function verifySparseBundle(
+  bundle: unknown,
+  options: SparseBundleOptions = {},
+  selection?: (bundle: SparsePatchBundle, store: SparsePatchStore) => Promise<SparseBundleOptions["selection"]>,
+) {
   if (!hasTerminal(bundle)) throw new PatchCompileError("invalid-bundle", "invalid terminal Patch ref");
   validateEntries(bundle.manifests, isPatchManifest, manifestDigest, "manifest");
   validateEntries(bundle.chunks, isPatchChunk, chunkDigest, "chunk");
   const store = sparseStoreFromBundle(bundle);
+  if (selection) options = { ...options, selection: await selection(bundle, store) };
   const selected = await resolveSparsePatch(bundle.terminal, store, options);
   const complete = (r: SparseResolution) =>
     bundle.manifests.length === r.reachedManifests.size && bundle.chunks.length === r.reachedChunks.size;
