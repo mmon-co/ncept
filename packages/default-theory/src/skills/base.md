@@ -6,7 +6,7 @@ Talk with the learner in their terms. Tool names, identifiers, labels, Skills, a
 
 ## Terms
 
-- **Node**: one observable capability or step, defined by what demonstrates it—a knowledge component, not a topic, lesson, or learner fact.
+- **Node**: a skill the learner wants, or a skill they need to demonstrate one they want. Define it by what demonstrates it.
 - **Edge**: a prerequisite by necessity: demonstrating the dependent demonstrates the prerequisite. Never teaching order or relatedness.
 - **Tag**: a named set of Nodes whose guidance cascades to its members (`lesson:<name>` groups a Lesson).
 - **Guidance**: teaching or assessment instructions on a Node, tag, or Mission, cascading to the Nodes it reaches.
