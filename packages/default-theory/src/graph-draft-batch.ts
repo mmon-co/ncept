@@ -130,11 +130,11 @@ export const graphDraftBatch = {
   compile(input, graph, previous) {
     const operations: SemanticOperation[] = [];
     const nodes = new Set(graph.nodes.map(({ id }) => id));
-    const edges = new Set(graph.edges.map(({ id }) => id));
+    const edges = new Map(graph.edges.map((edge) => [edge.id, edge]));
     const metadata = new Map<MetadataSetId, Readonly<Record<string, MetadataValue>>>();
     for (const operation of previous) {
       if (operation.kind === "add-node") nodes.add(operation.node.id);
-      if (operation.kind === "add-edge") edges.add(operation.edge.id);
+      if (operation.kind === "add-edge") edges.set(operation.edge.id, operation.edge);
       if (operation.kind === "add-metadata-set")
         metadata.set(operation.metadataSet.id, operation.metadataSet.properties);
     }
@@ -152,6 +152,9 @@ export const graphDraftBatch = {
       const id = identifiedEdge(value, path);
       if (!edges.has(id)) fail(path, "unknown Edge " + id);
       return id;
+    };
+    const existingEdge = (from: NodeId, to: NodeId) => {
+      for (const edge of edges.values()) if (edge.from === from && edge.to === to) return edge.id;
     };
     const optionalPriority = (value: unknown, path: string) => {
       if (typeof value !== "number" || !Number.isFinite(value)) fail(path, "expected a finite number");
@@ -190,10 +193,15 @@ export const graphDraftBatch = {
       const edge = object(value, path);
       const from = nodeRef(edge.from, path + ".from");
       const to = nodeRef(edge.to, path + ".to");
+      const existing = edge.id === undefined ? existingEdge(from, to) : undefined;
       const id: EdgeId =
-        edge.id === undefined ? `edge-${digestSuffix([from, to])}` : identifiedEdge(edge.id, path + ".id");
-      edges.add(id);
-      operations.push({ kind: "add-edge", edge: { id, from, to } });
+        edge.id === undefined
+          ? (existing ?? `edge-${digestSuffix([from, to])}`)
+          : identifiedEdge(edge.id, path + ".id");
+      if (existing === undefined) {
+        edges.set(id, { id, from, to });
+        operations.push({ kind: "add-edge", edge: { id, from, to } });
+      }
       if (edge.because !== undefined)
         putMetadata(
           `metadata-${id}`,
