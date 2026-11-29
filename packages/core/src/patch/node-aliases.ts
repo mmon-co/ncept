@@ -1,4 +1,4 @@
-import type { ExactPatchRef, NodeId, PatchId } from "./model.js";
+import { exactPatchRefKey, type ExactPatchRef, type NodeId, type PatchId, type SemanticOperation } from "./model.js";
 
 export type NodeNamespace = `node-${string}-`;
 
@@ -46,6 +46,31 @@ export function notebookNodeAliases(
     for (const prefix of namespaces) aliases.set(`${prefix}${id.slice("node-".length)}`, id);
   }
   return aliases;
+}
+
+export function declaredNodeIds(operations: Iterable<SemanticOperation>) {
+  return Array.from(operations).flatMap((op) => (op.kind === "add-node" ? [op.node.id] : []));
+}
+
+/** Include masked declarations, but only from revisions selected in this Notebook. */
+export async function notebookBaseNodeIds(
+  terminal: ExactPatchRef,
+  bases: readonly ExactPatchRef[],
+  read: (ref: ExactPatchRef) => Promise<{ nodes: readonly NodeId[]; bases: readonly ExactPatchRef[] }>,
+) {
+  const selected = new Map(bases.map((base) => [base.identity, base]));
+  const seen = new Set([exactPatchRefKey(terminal)]);
+  const declared = new Set<NodeId>();
+  async function visit(ref: ExactPatchRef) {
+    const key = exactPatchRefKey(ref);
+    if (seen.has(key)) return;
+    seen.add(key);
+    const header = await read(ref);
+    for (const id of header.nodes) declared.add(id);
+    for (const base of header.bases) await visit(selected.get(base.identity) ?? base);
+  }
+  for (const base of bases) await visit(base);
+  return declared;
 }
 
 /** The ID `id` reads as under `aliases`. */

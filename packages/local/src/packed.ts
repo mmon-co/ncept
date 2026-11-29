@@ -9,7 +9,8 @@ import {
   notebookNodeAliases,
   packedPatchReader,
   readSparseStructure,
-  type NodeId,
+  declaredNodeIds,
+  notebookBaseNodeIds,
   type NodeNamespace,
   type PatchSelection,
   sparseNotebookSelection,
@@ -77,21 +78,15 @@ export class PackedPatches {
     const reader = packedPatchReader(this.getChunk);
     async function declarations(m: PatchManifest) {
       const ops = await readSparseStructure(reader, m, false);
-      return Array.from(ops.values()).flatMap((op) => (op.kind === "add-node" ? [op.node.id] : []));
+      return declaredNodeIds(ops.values());
     }
     const own = await declarations(manifest);
     if (!own.length) return selection;
-    const seen = new Set([terminal.digest]);
-    const baseDeclared = new Set<NodeId>();
-    const visit = async (ref: ExactPatchRef) => {
-      if (seen.has(ref.digest)) return;
-      seen.add(ref.digest);
+    const baseDeclared = await notebookBaseNodeIds(terminal, manifest.bases, async (ref) => {
       const base = this.manifests.get(ref.digest);
       if (!base) throw new Error("missing Patch manifest: " + ref.digest);
-      for (const id of await declarations(base)) baseDeclared.add(id);
-      for (const child of base.bases) await visit(selection.get(child.identity) ?? child);
-    };
-    for (const base of manifest.bases) await visit(base);
+      return { bases: base.bases, nodes: await declarations(base) };
+    });
     return sparseNotebookSelection(manifest, notebookNodeAliases(namespaces, own, baseDeclared));
   }
   async reading(terminal: ExactPatchRef, namespaces?: readonly NodeNamespace[]) {
