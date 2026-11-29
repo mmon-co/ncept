@@ -5,6 +5,7 @@ import {
   manifestDigest,
   packPatchContent,
   extractSparseClosure,
+  NO_NODE_ALIASES,
   sparseNotebookSelection,
   unpackPatchContent,
   verifySparseBundle,
@@ -62,7 +63,7 @@ export class PackedPatches {
     const manifest = this.manifests.get(terminal.digest);
     if (!manifest) throw new Error("missing Patch manifest: " + terminal.digest);
     const options = {
-      selection: sparseNotebookSelection(manifest),
+      selection: sparseNotebookSelection(manifest, NO_NODE_ALIASES),
       completeTerminal: true,
       availablePlaygrounds: new Set(["local"]),
     };

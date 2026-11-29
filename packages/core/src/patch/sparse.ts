@@ -22,7 +22,6 @@ import {
   type ExactPatchRef,
   type BaseRef,
   type BaseQuery,
-  type PatchId,
   type PatchRevision,
   type MetadataSubject,
   type MetadataSetId,
@@ -31,6 +30,7 @@ import {
   type ContributionProvenance,
 } from "./model.js";
 import { sameMetadataSubjects, validateMetadataProperties } from "./metadata.js";
+import type { PatchSelection } from "./node-aliases.js";
 import { orderRevisions, resolveBundleUncached, type VariantResolution } from "./resolve.js";
 
 export interface SparsePatchStore {
@@ -68,7 +68,7 @@ export function sparseStoreFromContents(contents: Iterable<PatchContent>) {
 }
 export interface SparseResolutionOptions {
   readonly availablePlaygrounds?: ReadonlySet<string>;
-  readonly selection?: ReadonlyMap<PatchId, ExactPatchRef>;
+  readonly selection?: PatchSelection;
   readonly includeMaterials?: boolean;
   readonly roots?: readonly BaseRef[];
   readonly rootDemand?: readonly Op[] | PatchManifest;

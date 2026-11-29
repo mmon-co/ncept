@@ -4,7 +4,6 @@ import type {
   ExactPatchRef,
   GraphCompilationInput,
   PatchContent,
-  PatchId,
   PatchMetadata,
   NodeId,
   ResolvedGraph,
@@ -25,6 +24,7 @@ import {
   type SparsePatchInput,
 } from "./sparse.js";
 import { selectGraph } from "./select.js";
+import type { PatchSelection } from "./node-aliases.js";
 
 const HIGH_IN_DEGREE = 5;
 
@@ -329,17 +329,18 @@ export async function compileSparseGraphDiff(
   targets: readonly NodeId[],
   citations: PatchMetadata["citations"] = [],
   retractions: readonly string[] = [],
-  selection?: ReadonlyMap<PatchId, ExactPatchRef>,
+  selection?: PatchSelection,
+  // New add-node operations can make additional aliases read relatively in the prospective Notebook.
+  prospectiveSelection = selection,
 ): Promise<CompiledGraphDiff & { readonly content: PatchContent }> {
   const { terminal } = input;
   const { store } = sparseReader(input);
-  const options = selection ? { selection } : {};
-  const before = await resolveSparsePatch(terminal, store, options);
+  const before = await resolveSparsePatch(terminal, store, { selection });
   operations = carryElaborationTags(before.graph, operations, () => before.authoredTags);
   const own = await unpackPatchContentAsync(await readSparseManifest(store, terminal), (d) =>
     store.getChunk(d, terminal.digest),
   );
-  async function prospective(content: PatchContent) {
+  async function prospective(content: PatchContent, reading: PatchSelection | undefined) {
     const { manifest, chunks } = packPatchContent(content);
     const ref = { identity: terminal.identity, digest: manifestDigest(manifest) };
     const overlay = {
@@ -347,17 +348,28 @@ export async function compileSparseGraphDiff(
       getChunk: async (d: typeof ref.digest, owner?: typeof ref.digest) =>
         (owner === undefined || owner === ref.digest ? chunks.get(d) : undefined) ?? store.getChunk(d, owner),
     };
-    return (await resolveSparsePatchView(ref, overlay, options, new Map([[exactPatchRefKey(ref), manifest]]))).graph;
+    return (
+      await resolveSparsePatchView(ref, overlay, { selection: reading }, new Map([[exactPatchRefKey(ref), manifest]]))
+    ).graph;
   }
   const content = composePatch(own, operations, citations, retractions);
   try {
     return {
-      ...finishDiff(terminal, await prospective(content), operations, targets, citations, retractions),
+      ...finishDiff(
+        terminal,
+        await prospective(content, prospectiveSelection),
+        operations,
+        targets,
+        citations,
+        retractions,
+      ),
       content,
     };
   } catch (error) {
     if (!structuralError(error)) throw error;
-    const current = retractions.length ? await prospective(composePatch(own, [], [], retractions)) : before.graph;
+    const current = retractions.length
+      ? await prospective(composePatch(own, [], [], retractions), selection)
+      : before.graph;
     throw new GraphDiffCompileError(approximateReport(terminal, current, operations, targets));
   }
 }

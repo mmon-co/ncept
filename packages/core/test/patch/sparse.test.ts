@@ -23,6 +23,7 @@ import {
   resolveAvailablePatchGraph,
   resolveVariantBundle,
   resolveVariantStack,
+  NO_NODE_ALIASES,
   sparseNotebookSelection,
   sparseStoreFromPacked,
   type PatchId,
@@ -533,7 +534,7 @@ test("a sparse closure verifies exactly the pages justifying the selected attach
   const store = sparseStoreFromPacked([base, current, terminal].map(packPatchContent));
   const authored = await extractSparseClosure(terminal.ref, store);
   const options = { selection: new Map([[base.ref.identity, current.ref]]) };
-  expect(sparseNotebookSelection(packPatchContent(terminal).manifest).get(base.ref.identity)).toEqual(
+  expect(sparseNotebookSelection(packPatchContent(terminal).manifest, NO_NODE_ALIASES).get(base.ref.identity)).toEqual(
     terminal.bases[0],
   );
   const selected = await extractSparseClosure(terminal.ref, store, options);

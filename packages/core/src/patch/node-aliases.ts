@@ -1,4 +1,4 @@
-import type { NodeId } from "./model.js";
+import type { ExactPatchRef, NodeId, PatchId } from "./model.js";
 
 /**
  * How a principal's own published Nodes read inside one of its Notebooks. Capture names a
@@ -15,6 +15,15 @@ import type { NodeId } from "./model.js";
 export type NodeAliases = ReadonlyMap<NodeId, NodeId>;
 
 export const NO_NODE_ALIASES: NodeAliases = new Map();
+
+/** Keep the Notebook's Node names with its base bindings wherever a reading is passed on. */
+export interface PatchSelection extends ReadonlyMap<PatchId, ExactPatchRef> {
+  readonly aliases?: NodeAliases;
+}
+
+export function notebookBaseSelection(bases: readonly ExactPatchRef[], aliases: NodeAliases): PatchSelection {
+  return Object.assign(new Map(bases.map((ref) => [ref.identity, ref])), { aliases });
+}
 
 /**
  * Aliases for a Notebook of the principal whose Node namespace is `namespace` (`node-<key>-`).

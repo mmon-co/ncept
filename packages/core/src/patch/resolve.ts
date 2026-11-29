@@ -1,5 +1,14 @@
 import { satisfiesVersionRange } from "../version_range.js";
 import { takeBase } from "./select.js";
+import { relocateOperation, relocateOperations, relocateBaseTake } from "./copy.js";
+import { relocateMissionSuggestions } from "./missions.js";
+import {
+  NO_NODE_ALIASES,
+  notebookBaseSelection,
+  relativeNodeId,
+  type NodeAliases,
+  type PatchSelection,
+} from "./node-aliases.js";
 import { joinExport, narrowExport, type Export } from "./base-export.js";
 import { canonicalJson } from "../digest.js";
 import { candidateRevision } from "./release.js";
@@ -146,6 +155,7 @@ function validateMaskTarget(
   owner: ExactPatchRef,
   mask: ExactContributionMask,
   appliedRevisions: ReadonlyMap<string, PatchRevision>,
+  aliases: NodeAliases,
 ): void {
   const source = appliedRevisions.get(exactPatchRefKey(mask.source));
   if (source === undefined) staleMask(owner, mask, "the exact source is not available earlier in scope");
@@ -154,7 +164,7 @@ function validateMaskTarget(
   const operation = source.delta.operations[mask.operationIndex];
   if (operation === undefined) staleMask(owner, mask, "the source operation does not exist");
 
-  const matches = matchesMask(operation, mask);
+  const matches = matchesMask(operation, mask, aliases);
   if (!matches) staleMask(owner, mask, "the source operation contributes to a different entity");
   if (mask.property === undefined) return;
   if (operation.kind !== "add-metadata-set" || !Object.hasOwn(operation.metadataSet.properties, mask.property))
@@ -164,11 +174,12 @@ function validateMaskTarget(
 function replacementMask(
   mask: ExactContributionMask,
   revision: PatchRevision | undefined,
+  aliases?: NodeAliases,
 ): ExactContributionMask | undefined {
   const index = revision?.delta.operations.findIndex(
     (op, i, ops) =>
       Object.hasOwn(ops, i) &&
-      matchesMask(op, mask) &&
+      matchesMask(op, mask, aliases) &&
       (mask.property === undefined ||
         (op.kind === "add-metadata-set" && Object.hasOwn(op.metadataSet.properties, mask.property))),
   );
@@ -177,9 +188,15 @@ function replacementMask(
     : undefined;
 }
 
-export function matchesMask(operation: SemanticOperation, mask: ExactContributionMask): boolean {
+export function matchesMask(
+  operation: SemanticOperation,
+  mask: ExactContributionMask,
+  aliases = NO_NODE_ALIASES,
+): boolean {
   return (
-    (operation.kind === "add-node" && mask.entity.kind === "node" && operation.node.id === mask.entity.id) ||
+    (operation.kind === "add-node" &&
+      mask.entity.kind === "node" &&
+      relativeNodeId(aliases, operation.node.id) === relativeNodeId(aliases, mask.entity.id)) ||
     (operation.kind === "add-edge" && mask.entity.kind === "edge" && operation.edge.id === mask.entity.id) ||
     (operation.kind === "add-metadata-set" &&
       mask.entity.kind === "metadata-set" &&
@@ -199,8 +216,9 @@ function registerMask(
   appliedRevisions: ReadonlyMap<string, PatchRevision>,
   maskedContributions: Set<string>,
   maskedProperties: Set<string>,
+  aliases: NodeAliases,
 ): void {
-  validateMaskTarget(owner, mask, appliedRevisions);
+  validateMaskTarget(owner, mask, appliedRevisions, aliases);
   if (mask.property === undefined) {
     maskedContributions.add(contributionKey(mask.source, mask.operationIndex));
     return;
@@ -506,7 +524,7 @@ export function resolvePatchBundleWithVariants(
   notebook: ClosedPatchBundle,
   layers: readonly PatchVariantLayer[],
   availablePlaygrounds?: ReadonlySet<string>,
-  selection?: ReadonlyMap<PatchId, ExactPatchRef>,
+  selection?: PatchSelection,
 ): VariantResolution {
   let projected = notebook;
   let resolution = resolveBundle(notebook, availablePlaygrounds, undefined, undefined, selection);
@@ -569,6 +587,7 @@ function collectOperation(
   operation: PatchRevision["delta"]["operations"][number],
   operationIndex: number,
   collection: ContributionCollection,
+  aliases: NodeAliases,
 ): void {
   const provenance = { patch: owner, operationIndex };
   if (operation.kind === "add-node") {
@@ -596,7 +615,14 @@ function collectOperation(
   } else if (operation.kind === "define-tag") {
     collection.tags.push(operation.tag);
   } else {
-    registerMask(owner, operation.mask, collection.appliedRevisions, collection.masked, collection.maskedProperties);
+    registerMask(
+      owner,
+      operation.mask,
+      collection.appliedRevisions,
+      collection.masked,
+      collection.maskedProperties,
+      aliases,
+    );
   }
 }
 
@@ -623,17 +649,19 @@ function mergeMetadataProperties(
   return { properties, provenance };
 }
 
-const notebookSelections = new WeakMap<ClosedPatchBundle, ReadonlyMap<PatchId, ExactPatchRef>>();
+const notebookSelections = new WeakMap<ClosedPatchBundle, WeakMap<NodeAliases, PatchSelection>>();
 
 /** Direct Notebook bindings select resolution without rewriting authored history. The same
  * selection identity lets compile, read and acceptance checks share the bundle's resolution. */
-export function notebookSelection(bundle: ClosedPatchBundle): ReadonlyMap<PatchId, ExactPatchRef> {
-  const cached = notebookSelections.get(bundle);
+export function notebookSelection(bundle: ClosedPatchBundle, aliases: NodeAliases): PatchSelection {
+  let selections = notebookSelections.get(bundle);
+  if (!selections) notebookSelections.set(bundle, (selections = new WeakMap()));
+  const cached = selections.get(aliases);
   if (cached) return cached;
   const terminal = bundle.revisions.find(({ ref }) => sameExactPatchRef(ref, bundle.terminal));
   if (!terminal) throw new Error("Notebook terminal unavailable");
-  const selection = new Map(terminal.bases.map((ref) => [ref.identity, ref]));
-  notebookSelections.set(bundle, selection);
+  const selection = notebookBaseSelection(terminal.bases, aliases);
+  selections.set(aliases, selection);
   return selection;
 }
 
@@ -643,7 +671,7 @@ export function notebookSelection(bundle: ClosedPatchBundle): ReadonlyMap<PatchI
 export function resolvePatchBundle(
   bundle: ClosedPatchBundle,
   availablePlaygrounds?: ReadonlySet<string>,
-  selection?: ReadonlyMap<PatchId, ExactPatchRef>,
+  selection?: PatchSelection,
 ): ResolvedGraph {
   return resolveBundle(bundle, availablePlaygrounds, undefined, undefined, selection).graph;
 }
@@ -658,7 +686,7 @@ export function resolveAvailablePatchGraph(
   bases: readonly ClosedPatchBundle[],
   layers: readonly PatchVariantLayer[] = [],
   availablePlaygrounds?: ReadonlySet<string>,
-  selection?: ReadonlyMap<PatchId, ExactPatchRef>,
+  selection?: PatchSelection,
 ): ResolvedGraph {
   const direct = new Set(terminal.bases.map(exactPatchRefKey));
   const supplied = new Set(bases.map((base) => exactPatchRefKey(base.terminal)));
@@ -725,7 +753,7 @@ const resolutions = new WeakMap<
   ClosedPatchBundle,
   {
     availablePlaygrounds?: ReadonlySet<string>;
-    selection?: ReadonlyMap<PatchId, ExactPatchRef>;
+    selection?: PatchSelection;
     resolution: VariantResolution;
   }[]
 >();
@@ -735,7 +763,7 @@ function resolveBundle(
   availablePlaygrounds?: ReadonlySet<string>,
   variantOperations?: ReadonlyMap<number, SemanticOperation | null>,
   roots?: readonly ExactPatchRef[],
-  selection?: ReadonlyMap<PatchId, ExactPatchRef>,
+  selection?: PatchSelection,
 ): VariantResolution {
   if (variantOperations !== undefined || roots !== undefined)
     return resolveBundleUncached(bundle, availablePlaygrounds, variantOperations, roots, selection);
@@ -763,13 +791,18 @@ export function resolveBundleUncached(
   availablePlaygrounds?: ReadonlySet<string>,
   variantOperations?: ReadonlyMap<number, SemanticOperation | null>,
   roots?: readonly BaseRef[],
-  selection?: ReadonlyMap<PatchId, ExactPatchRef>,
+  selection?: PatchSelection,
   rootDemand: readonly SemanticOperation[] = [],
   hooks?: ResolutionPlanHooks,
 ): VariantResolution {
   const ordered = orderRevisions(bundle, roots, selection);
   const exports = new Map<string, Export>();
-  const resolve = (terminal: ExactPatchRef, path?: Export) =>
+  const aliases = selection?.aliases ?? NO_NODE_ALIASES;
+  const stored = aliases.size
+    ? new Map(Array.from(aliases, ([qualified, relative]) => [relative, qualified]))
+    : undefined;
+  const storedNode = (id: NodeId) => stored?.get(id) ?? id;
+  const resolve = (terminal: ExactPatchRef, path?: Export, names = aliases) =>
     resolveOrdered(
       terminal,
       path ? { ...ordered, revisions: ordered.revisions.filter((r) => path.has(r)) } : ordered,
@@ -778,6 +811,7 @@ export function resolveBundleUncached(
       selection,
       path,
       exports,
+      names,
     );
   if (
     !hooks &&
@@ -787,13 +821,13 @@ export function resolveBundleUncached(
     return resolve(bundle.terminal);
   const graphs = new Map<string, ResolvedGraph>();
   const selectedRevisions = new Map(ordered.revisions.map((r) => [exactPatchRefKey(r.ref), r]));
-  const demand = (ops: readonly SemanticOperation[]) =>
+  const demand = (ops: readonly SemanticOperation[], names: NodeAliases) =>
     selection
       ? ops.flatMap((op): SemanticOperation[] => {
           if (op.kind !== "mask-contribution") return [op];
           const source = selection.get(op.mask.source.identity);
           if (!source || sameExactPatchRef(source, op.mask.source)) return [op];
-          const mask = replacementMask(op.mask, selectedRevisions.get(exactPatchRefKey(source)));
+          const mask = replacementMask(op.mask, selectedRevisions.get(exactPatchRefKey(source)), names);
           return mask ? [{ ...op, mask }] : [];
         })
       : ops;
@@ -802,10 +836,14 @@ export function resolveBundleUncached(
     graph: ResolvedGraph,
     take: NonNullable<BaseRef["take"]>,
     ops: readonly SemanticOperation[],
+    names: NodeAliases,
   ) => {
-    const references = demand(ops);
-    hooks?.beforeTake?.(graph, take, references);
-    return narrowExport(source, takeBase(graph, take, references));
+    const references = demand(ops, names);
+    // Narrow paths in authored names. Only the Notebook's own take and demand speak relative IDs.
+    const storedTake = names.size ? relocateBaseTake(take, storedNode) : take;
+    const storedReferences = names.size ? relocateOperations({ operations: references }, storedNode) : references;
+    hooks?.beforeTake?.(graph, storedTake, storedReferences);
+    return narrowExport(source, takeBase(graph, storedTake, storedReferences));
   };
   for (const revision of ordered.revisions) {
     const path: Export = new Map();
@@ -816,9 +854,13 @@ export function resolveBundleUncached(
       if (!source) throw new PatchCompileError("invalid-bundle", "missing base export");
       if (base.take === undefined) joinExport(path, source);
       else {
-        const graph = graphs.get(key) ?? resolve(ref, source).graph;
+        const graph = graphs.get(key) ?? resolve(ref, source, NO_NODE_ALIASES).graph;
         graphs.set(key, graph);
-        joinExport(path, narrow(source, graph, base.take, hooks?.demand?.(revision) ?? revision.delta.operations));
+        const names = sameExactPatchRef(revision.ref, bundle.terminal) ? aliases : NO_NODE_ALIASES;
+        joinExport(
+          path,
+          narrow(source, graph, base.take, hooks?.demand?.(revision) ?? revision.delta.operations, names),
+        );
       }
     }
     const own = new Map<number, SemanticOperation>();
@@ -831,7 +873,12 @@ export function resolveBundleUncached(
   for (const root of terminals) {
     const source = exports.get(exactPatchRefKey(root));
     if (source)
-      joinExport(path, root.take ? narrow(source, resolve(root, source).graph, root.take, rootDemand) : source);
+      joinExport(
+        path,
+        root.take
+          ? narrow(source, resolve(root, source, NO_NODE_ALIASES).graph, root.take, rootDemand, aliases)
+          : source,
+      );
   }
   const replay = () => resolve(bundle.terminal, path);
   hooks?.plan?.(path, replay);
@@ -843,9 +890,10 @@ function resolveOrdered(
   ordered: ReturnType<typeof orderRevisions>,
   availablePlaygrounds?: ReadonlySet<string>,
   variantOperations?: ReadonlyMap<number, SemanticOperation | null>,
-  selection?: ReadonlyMap<PatchId, ExactPatchRef>,
+  selection?: PatchSelection,
   path?: Export,
   exports?: ReadonlyMap<string, Export>,
+  aliases = NO_NODE_ALIASES,
 ): VariantResolution {
   const staleMasks: ExactContributionMask[] = [];
   const orderedRevisions = ordered.revisions;
@@ -860,14 +908,20 @@ function resolveOrdered(
     appliedRevisions: new Map(),
   };
 
+  const readNode = (id: NodeId) => relativeNodeId(aliases, id);
+  const read = (owner: ExactPatchRef, op: SemanticOperation) =>
+    aliases.size && !sameExactPatchRef(owner, terminal) ? relocateOperation(op, readNode) : op;
+
   for (const revision of orderedRevisions) {
+    const own = sameExactPatchRef(revision.ref, terminal);
+    const maskAliases = own ? aliases : NO_NODE_ALIASES;
     validateMetadataProperties(revision.metadata.properties);
     revision.delta.operations.forEach((operation) => {
       if (operation.kind === "add-metadata-set") validateMetadataProperties(operation.metadataSet.properties);
     });
     revision.delta.operations.forEach((original, index) => {
       const operation =
-        sameExactPatchRef(revision.ref, terminal) && variantOperations?.has(index)
+        own && variantOperations?.has(index)
           ? variantOperations.get(index)
           : path
             ? path.get(revision)?.get(index)
@@ -877,16 +931,22 @@ function resolveOrdered(
         const source = selection?.get(mask.source.identity);
         if (source && !sameExactPatchRef(source, mask.source)) {
           const target = collection.appliedRevisions.get(exactPatchRefKey(source));
-          const replacement = replacementMask(mask, target);
+          const replacement = replacementMask(mask, target, maskAliases);
           if (!replacement) {
             staleMasks.push(mask);
             return;
           }
-          collectOperation(revision.ref, { kind: "mask-contribution", mask: replacement }, index, collection);
+          collectOperation(
+            revision.ref,
+            { kind: "mask-contribution", mask: replacement },
+            index,
+            collection,
+            maskAliases,
+          );
           return;
         }
       }
-      if (operation) collectOperation(revision.ref, operation, index, collection);
+      if (operation) collectOperation(revision.ref, read(revision.ref, operation), index, collection, maskAliases);
     });
     collection.appliedRevisions.set(exactPatchRefKey(revision.ref), revision);
   }
@@ -964,10 +1024,13 @@ function resolveOrdered(
       for (const { provenance } of active) {
         const key = exactPatchRefKey(provenance.patch);
         const owner = collection.appliedRevisions.get(key);
-        const op = owner?.delta.operations[provenance.operationIndex];
+        const original = owner?.delta.operations[provenance.operationIndex];
+        const op = owner && original && read(owner.ref, original);
         const local = prior.flatMap((p) => {
           const inherited = exports?.get(key)?.get(p.owner)?.get(p.index);
-          return inherited?.kind === "add-metadata-set" ? [inherited.metadataSet] : [];
+          if (inherited?.kind !== "add-metadata-set") return [];
+          const relocated = read(p.owner.ref, inherited);
+          return relocated.kind === "add-metadata-set" ? [relocated.metadataSet] : [];
         });
         const valid =
           owner &&
@@ -1021,11 +1084,21 @@ function resolveOrdered(
   for (const [key, contributions] of collection.materials) {
     let current: Material | undefined;
     let chain: ContributionProvenance[] = [];
+    let ownPublished = true;
     for (const { value, provenance } of contributions.filter(({ provenance }) => enabled(provenance))) {
       if (value.kind === "add-material") {
         const material = canonicalMaterial(value.material);
-        if (current && canonicalJson(current) !== canonicalJson(material))
+        const own = sameExactPatchRef(provenance.patch, terminal);
+        if (current && !(own && ownPublished) && canonicalJson(current) !== canonicalJson(material))
           throw new PatchCompileError("incompatible-contribution", `material ${key} has conflicting additions`);
+        // A take can narrow away the Node that marks this published copy as the Notebook's own.
+        const original =
+          aliases.size && !own
+            ? collection.appliedRevisions.get(exactPatchRefKey(provenance.patch))?.delta.operations[
+                provenance.operationIndex
+              ]
+            : undefined;
+        ownPublished &&= original?.kind === "add-material" && original.material.about.some((id) => aliases.has(id));
         current = material;
         chain.push(provenance);
       } else if (value.kind === "edit-material") {
@@ -1038,6 +1111,7 @@ function resolveOrdered(
           throw new PatchCompileError("incompatible-contribution", `material ${key} does not exist to remove`);
         current = undefined;
         chain = [];
+        ownPublished = true;
       }
     }
     if (current) {
@@ -1151,7 +1225,9 @@ function resolveOrdered(
   }
 
   const patchMetadata: Record<PatchId, PatchMetadata> = {};
-  for (const revision of orderedRevisions) patchMetadata[revision.ref.identity] = revision.metadata;
+  for (const { ref, metadata } of orderedRevisions)
+    patchMetadata[ref.identity] =
+      aliases.size && !sameExactPatchRef(ref, terminal) ? relocateMissionSuggestions(metadata, readNode) : metadata;
   const graph: ResolvedGraph = {
     terminal,
     patchOrder: orderedRevisions.map((revision) => revision.ref),

@@ -8,6 +8,8 @@ import {
   isMaterialMeta,
   isMission,
   isNodeId,
+  NO_NODE_ALIASES,
+  notebookBaseSelection,
   nodeCascadedProperty,
   parseGraphQuery,
   projectVisualGraph,
@@ -128,7 +130,7 @@ function graphDiff<S>(
       edits.targets,
       edits.citations,
       edits.retractions,
-      new Map(view.personal.bases.map((ref) => [ref.identity, ref])),
+      notebookBaseSelection(view.personal.bases, NO_NODE_ALIASES),
     );
     return { view, compiled, edits, content: compiled.content };
   });

@@ -118,7 +118,7 @@ interface Relocation {
   materialTargets?: ReadonlyMap<string, string>;
 }
 
-function relocateOperation(
+export function relocateOperation(
   operation: SemanticOperation,
   node: (id: NodeId) => NodeId,
   {

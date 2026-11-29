@@ -1,5 +1,6 @@
 import type { ContentDigest } from "../digest.js";
 import type { Tag, TagIndex } from "../theory/theory.js";
+import type { PatchSelection } from "./node-aliases.js";
 
 export type PatchId = `patch-${string}`;
 export type NodeId = `node-${string}`;
@@ -363,7 +364,7 @@ export interface VisualProjectionInput {
 
 export interface GraphCompilationInput {
   readonly bundle: ClosedPatchBundle;
-  readonly selection?: ReadonlyMap<PatchId, ExactPatchRef>;
+  readonly selection?: PatchSelection;
   readonly attachedTags?: readonly GraphTag[];
   readonly query?: GraphQuery;
   readonly tags?: TagIndex;

@@ -22,6 +22,7 @@ import {
   type SparseResolutionOptions,
   type SparseResolution,
 } from "./sparse.js";
+import { notebookBaseSelection, type NodeAliases, type PatchSelection } from "./node-aliases.js";
 
 export interface SparseBundleOptions extends SparseResolutionOptions {
   readonly completeTerminal?: boolean;
@@ -192,10 +193,8 @@ export async function resolveSparseBundle(bundle: SparsePatchBundle, options?: S
   return (await verifySparseBundle(bundle, options)).graph;
 }
 
-export function sparseNotebookSelection(
-  manifest: PatchManifest,
-): ReadonlyMap<ExactPatchRef["identity"], ExactPatchRef> {
-  return new Map(manifest.bases.map((ref) => [ref.identity, ref]));
+export function sparseNotebookSelection(manifest: PatchManifest, aliases: NodeAliases): PatchSelection {
+  return notebookBaseSelection(manifest.bases, aliases);
 }
 
 /** The authored content types and hashes present in this particular reading. */

@@ -7,6 +7,7 @@ import {
   extractSparseClosure,
   GraphDiffCompileError,
   packPatchContent,
+  NO_NODE_ALIASES,
   sparseNotebookSelection,
   resolvePatchBundle,
   resolveSparsePatch,
@@ -390,7 +391,7 @@ test("sparse Notebook compilation resolves its candidate and fetches only newly 
   const fresh = pages.get("node-spans")?.[0];
   const absent = pages.get("node-vectors")?.[0];
   if (!fresh || !absent) throw new Error("expected separate label pages");
-  const selection = sparseNotebookSelection(packPatchContent(notebook).manifest);
+  const selection = sparseNotebookSelection(packPatchContent(notebook).manifest, NO_NODE_ALIASES);
   const previous = await extractSparseClosure(notebook.ref, store, { selection });
   expect(new Map(previous.chunks).has(fresh)).toBe(false);
   expect((await resolveSparsePatch(notebook.ref, sparseStoreFromBundle(previous), { selection })).graph).toEqual(

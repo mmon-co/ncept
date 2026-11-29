@@ -21,6 +21,7 @@ import {
   type RootPatchDefinition,
   type SemanticDelta,
 } from "./model.js";
+import type { NodeAliases } from "./node-aliases.js";
 import { notebookSelection, resolvePatchBundle, resolvePatchBundleWithVariants } from "./resolve.js";
 
 export const PERSONAL_PATCH_ID = "patch-personal" as const;
@@ -91,9 +92,13 @@ export function notebookBundleForRevision(
   return bundleForRevision(ref, contents, new Map(content.bases.map((base) => [base.identity, base])));
 }
 
-export function resolveNotebookRevision(ref: ExactPatchRef, contents: ReadonlyMap<ContentDigest, PatchContent>) {
+export function resolveNotebookRevision(
+  ref: ExactPatchRef,
+  contents: ReadonlyMap<ContentDigest, PatchContent>,
+  aliases: NodeAliases,
+) {
   const bundle = notebookBundleForRevision(ref, contents);
-  return { bundle, ...resolvePatchBundleWithVariants(bundle, [], undefined, notebookSelection(bundle)) };
+  return { bundle, ...resolvePatchBundleWithVariants(bundle, [], undefined, notebookSelection(bundle, aliases)) };
 }
 
 /** Close and digest-verify exact revisions from host-supplied content. Resolution checks the resulting graph. */

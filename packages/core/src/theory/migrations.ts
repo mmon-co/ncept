@@ -4,6 +4,7 @@ import {
   resolveNotebookRevision,
   type ResolvedGraph,
   exactPatchRefKey,
+  NO_NODE_ALIASES,
   notebookSelection,
   resolvePatchBundle,
   revisionContent,
@@ -129,7 +130,7 @@ export function migrateTheoryPatchClosure(
       resolve(candidate) {
         const at = candidate ? candidateRevision(ref.identity, relink(candidate)) : revision;
         contents.set(at.ref.digest, revisionContent(at));
-        return resolveNotebookRevision(at.ref, contents).graph;
+        return resolveNotebookRevision(at.ref, contents, NO_NODE_ALIASES).graph;
       },
     });
     const next = candidateRevision(ref.identity, relink(content));
@@ -211,5 +212,5 @@ function validateLiveBundle(profile: Profile): void {
       throw new Error(`Theory migration Patch content does not match ${revision.ref.identity}@${revision.ref.digest}`);
   }
   // Resolution checks the exact closure, including duplicate/unused revisions and base conflicts.
-  resolvePatchBundle(profile.patches, undefined, notebookSelection(profile.patches));
+  resolvePatchBundle(profile.patches, undefined, notebookSelection(profile.patches, NO_NODE_ALIASES));
 }
