@@ -33,7 +33,21 @@ export {
 } from "./resolve.js";
 export * from "./reify.js";
 export * from "./missions.js";
-export { relocateOperations, unscopedCopyTagName, type PatchCopy, type PatchInstanceId } from "./copy.js";
+export {
+  relocateOperations,
+  relocateBaseTake,
+  unscopedCopyTagName,
+  type PatchCopy,
+  type PatchInstanceId,
+} from "./copy.js";
+export {
+  parseReference,
+  isReferenceContent,
+  REFERENCE_CONTENT,
+  REFERENCE_MEDIA_TYPE,
+  type ReferenceDraft,
+  type ReferenceRecord,
+} from "./references.js";
 export * from "./node-aliases.js";
 export * from "./select.js";
 export * from "./project.js";
