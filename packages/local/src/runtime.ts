@@ -149,7 +149,7 @@ export class Runtime<S> {
     const theory = resolveTheory(profile.manifest.theory, this.theories);
     const reading =
       ref && !sameExactPatchRef(ref, profile.manifest.personal)
-        ? await PackedPatches.fromFiles(await this.profile.files()).reading(ref)
+        ? await PackedPatches.fromFiles(await this.profile.files()).reading(ref, profile.nodeNamespace)
         : profile;
     const { patches: bundle, graph, personal } = reading;
     const now = new Date().toISOString();
@@ -170,7 +170,7 @@ export class Runtime<S> {
     if (sameExactPatchRef(ref, profile.manifest.personal)) return { bundle: profile.patches, graph: profile.graph };
     const store = PackedPatches.fromFiles(await this.profile.files());
     if (ref.identity === profile.manifest.personal.identity) {
-      const { patches, graph } = await store.reading(ref);
+      const { patches, graph } = await store.reading(ref, profile.nodeNamespace);
       return { bundle: patches, graph };
     }
     const bundle = await extractSparseClosure(ref, store);
@@ -359,7 +359,7 @@ export class Runtime<S> {
     const revision = candidateRevision(view.graph.terminal.identity, content);
     const store = PackedPatches.fromFiles(await this.profile.files());
     store.add(content);
-    const reading = await store.reading(revision.ref);
+    const reading = await store.reading(revision.ref, view.profile.nodeNamespace);
     const { patches: bundle, graph } = reading;
     const profile = {
       ...view.profile,

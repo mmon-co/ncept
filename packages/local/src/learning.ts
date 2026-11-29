@@ -8,6 +8,8 @@ import {
   nodeCascadedProperty,
   readMissionPath,
   readMissionRun,
+  NO_NODE_ALIASES,
+  relativeNodeId,
   retire,
   selectGraph,
   setActive,
@@ -47,6 +49,7 @@ import type {
   Host,
   HostChatSetup,
   HostConfig,
+  HubOptions,
   HostSession,
   MissionReading,
   ModeSwitch,
@@ -167,8 +170,8 @@ function readMissions<S>(view: LearningView<S>, complete = false): readonly Miss
 }
 
 /** Read current learning state without day processing, receipts or model calls. */
-export async function openLearningReader<S>(profileDir: string, theories: readonly Theory<S>[]) {
-  const profile = await openProfile(profileDir, theories, { readOnly: true });
+export async function openLearningReader<S>(profileDir: string, theories: readonly Theory<S>[], hub?: HubOptions) {
+  const profile = await openProfile(profileDir, theories, { readOnly: true, hub });
   const settings = localSettings(await profile.read());
   const timezone = checkedTimezone(
     typeof settings.timezone === "string" ? settings.timezone : Intl.DateTimeFormat().resolvedOptions().timeZone,
@@ -419,7 +422,8 @@ export class LearningHost<S> {
     for (const target of mission.targets) {
       if (!view.graph.nodes.some(({ id }) => id === target.node)) throw new Error("Mission target is not in the graph");
       const source = await this.runtime.readPatch(target.provenance, view.profile);
-      if (!source.graph.nodes.some(({ id }) => id === target.node))
+      const aliases = view.profile.selection.aliases ?? NO_NODE_ALIASES;
+      if (!source.graph.nodes.some(({ id }) => relativeNodeId(aliases, id) === target.node))
         throw new Error("Invalid Mission target provenance");
     }
     const event = await this.runtime.event({ kind: "mission", text: mission.statement });
@@ -960,7 +964,7 @@ export class LearningHost<S> {
   }
 }
 export async function openHost<S>(options: OpenHostOptions<S>): Promise<Host> {
-  const profile = await openProfile(options.profileDir, options.theories);
+  const profile = await openProfile(options.profileDir, options.theories, { hub: options.hub });
   const config = localSettings(await profile.read());
   const timezone = checkedTimezone(
     typeof config.timezone === "string" ? config.timezone : Intl.DateTimeFormat().resolvedOptions().timeZone,

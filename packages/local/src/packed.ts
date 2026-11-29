@@ -6,6 +6,11 @@ import {
   packPatchContent,
   extractSparseClosure,
   NO_NODE_ALIASES,
+  notebookNodeAliases,
+  packedPatchReader,
+  readSparseStructure,
+  type NodeId,
+  type PatchSelection,
   sparseNotebookSelection,
   unpackPatchContent,
   verifySparseBundle,
@@ -18,6 +23,7 @@ import {
   type SparsePatchBundle,
 } from "@mmon-co/ncept-core";
 import type { ProfileFiles } from "./tar.js";
+import type { NodeNamespace } from "./hub-auth.js";
 
 export class PackedPatches {
   readonly manifests = new Map<ContentDigest, PatchManifest>();
@@ -59,17 +65,45 @@ export class PackedPatches {
     if (!manifest) throw new Error("missing Patch manifest: " + ref.digest);
     return unpackPatchContent(manifest, (d) => this.chunks.get(d));
   }
-  async reading(terminal: ExactPatchRef) {
+  include(bundle: SparsePatchBundle) {
+    for (const [d, manifest] of bundle.manifests) this.manifests.set(d, manifest);
+    for (const [d, chunk] of bundle.chunks) this.chunks.set(d, chunk);
+  }
+  async notebookSelection(terminal: ExactPatchRef, namespace?: NodeNamespace): Promise<PatchSelection> {
     const manifest = this.manifests.get(terminal.digest);
     if (!manifest) throw new Error("missing Patch manifest: " + terminal.digest);
+    const selection = sparseNotebookSelection(manifest, NO_NODE_ALIASES);
+    if (!namespace || !manifest.bases.length) return selection;
+    const reader = packedPatchReader(this.getChunk);
+    async function declarations(m: PatchManifest) {
+      const ops = await readSparseStructure(reader, m, false);
+      return Array.from(ops.values()).flatMap((op) => (op.kind === "add-node" ? [op.node.id] : []));
+    }
+    const own = await declarations(manifest);
+    if (!own.length) return selection;
+    const seen = new Set([terminal.digest]);
+    const baseDeclared = new Set<NodeId>();
+    const visit = async (ref: ExactPatchRef) => {
+      if (seen.has(ref.digest)) return;
+      seen.add(ref.digest);
+      const base = this.manifests.get(ref.digest);
+      if (!base) throw new Error("missing Patch manifest: " + ref.digest);
+      for (const id of await declarations(base)) baseDeclared.add(id);
+      for (const child of base.bases) await visit(selection.get(child.identity) ?? child);
+    };
+    for (const base of manifest.bases) await visit(base);
+    return sparseNotebookSelection(manifest, notebookNodeAliases(namespace, own, baseDeclared));
+  }
+  async reading(terminal: ExactPatchRef, namespace?: NodeNamespace) {
+    const selection = await this.notebookSelection(terminal, namespace);
     const options = {
-      selection: sparseNotebookSelection(manifest, NO_NODE_ALIASES),
+      selection,
       completeTerminal: true,
       availablePlaygrounds: new Set(["local"]),
     };
     const patches = await extractSparseClosure(terminal, this, options);
     const { graph } = await verifySparseBundle(patches, options);
-    return { patches, graph, personal: this.content(terminal) };
+    return { patches, graph, selection, personal: this.content(terminal) };
   }
   dense(ref: ExactPatchRef) {
     const contents = new Map<ContentDigest, PatchContent>();

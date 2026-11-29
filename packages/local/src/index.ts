@@ -6,6 +6,7 @@ export {
   browser as openInBrowser,
   beginHubBrowserSignIn,
   clearHubCredentials,
+  credentialsPath,
   hasHubCredentials,
   HubSignInRequired,
   type HubBrowserSignIn,

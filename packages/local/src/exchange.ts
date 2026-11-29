@@ -25,6 +25,7 @@ import {
   type ContentDigest,
   type ExactPatchRef,
   type PatchContent,
+  type PatchSelection,
   type Profile,
   type ProfileLogEntry,
   type TheoryRequirement,
@@ -32,6 +33,7 @@ import {
 import { object, parsePiSession, relocatePiSession } from "./sessions.js";
 import { decodeTar, encodeTar, type ProfileFiles } from "./tar.js";
 import { PackedPatches, packedFiles } from "./packed.js";
+import type { NodeNamespace } from "./hub-auth.js";
 export { packedFiles } from "./packed.js";
 export { encodeTar } from "./tar.js";
 export type { ProfileFiles } from "./tar.js";
@@ -54,6 +56,8 @@ export interface ValidatedProfile extends Omit<Profile, "patches"> {
   readonly patches: SparsePatchBundle;
   readonly graph: ResolvedGraph;
   readonly personal: PatchContent;
+  readonly selection: PatchSelection;
+  readonly nodeNamespace: NodeNamespace | undefined;
   readonly manifest: ProfileManifest;
   readonly blobs: ReadonlyMap<ContentDigest, Uint8Array>;
   /** Surface -> original pi JSONL; entry/message ids are preserved. */
@@ -153,8 +157,12 @@ export function logBytes(entries: readonly ProfileLogEntry[]): Uint8Array {
   const merged = mergeProfileLogs([], entries);
   return utf8.encode(merged.length ? merged.map((entry) => JSON.stringify(entry)).join("\n") + "\n" : "");
 }
-export async function validate(files: ProfileFiles, theories: readonly ConfiguredTheory[]): Promise<ValidatedProfile> {
-  const profile = await validateStructure(files);
+export async function validate(
+  files: ProfileFiles,
+  theories: readonly ConfiguredTheory[],
+  nodeNamespace?: NodeNamespace,
+): Promise<ValidatedProfile> {
+  const profile = await validateStructure(files, nodeNamespace);
   const { manifest } = profile;
   try {
     resolveTheory(manifest.theory, theories);
@@ -166,7 +174,7 @@ export async function validate(files: ProfileFiles, theories: readonly Configure
 export function liveLogPath(manifest: StoredManifest): string {
   return manifest.log === undefined ? "log.jsonl" : "log-" + manifest.log + ".jsonl";
 }
-async function validateStructure(files: ProfileFiles) {
+async function validateStructure(files: ProfileFiles, nodeNamespace?: NodeNamespace) {
   const stored = parseManifest(files.get("profile.json"));
   if (stored.format !== 2) throw new Error("Profile needs format migration");
   const manifest: ProfileManifest = { ...stored, format: 2 };
@@ -188,7 +196,7 @@ async function validateStructure(files: ProfileFiles) {
       throw new Error("Blob digest mismatch: " + path);
     blobs.set(digest, bytes);
   }
-  const reading = await store.reading(manifest.personal);
+  const reading = await store.reading(manifest.personal, nodeNamespace);
   for (const { hash } of [...resolvedGraphAttachments(reading.graph), ...contentAttachments(reading.personal)])
     if (!blobs.has(hash)) throw new Error("Missing Profile blob: " + hash);
   const sessions = new Map<string, string>();
@@ -202,7 +210,7 @@ async function validateStructure(files: ProfileFiles) {
   const log = files.get(liveLogPath(manifest));
   if (manifest.log !== undefined && (!log || attachmentDigest(log) !== manifest.log))
     throw new Error("Profile log digest mismatch");
-  return { manifest, ...reading, log: parseLog(log), blobs, sessions };
+  return { manifest, ...reading, nodeNamespace, log: parseLog(log), blobs, sessions };
 }
 /** Rewrite host-owned state before validating the log in its current shape. */
 export function migrateLessonLog(files: ProfileFiles): ProfileFiles {
@@ -287,7 +295,11 @@ export function migrateLessonLog(files: ProfileFiles): ProfileFiles {
 }
 
 /** Migrate structurally valid live data before ordinary strict Theory resolution. */
-export async function migrateProfileFiles(files: ProfileFiles, theories: readonly ConfiguredTheory[]) {
+export async function migrateProfileFiles(
+  files: ProfileFiles,
+  theories: readonly ConfiguredTheory[],
+  nodeNamespace?: NodeNamespace,
+) {
   files = migrateLessonLog(files);
   const next = new Map(files);
   let manifest = parseManifest(files.get("profile.json"));
@@ -406,7 +418,7 @@ export async function migrateProfileFiles(files: ProfileFiles, theories: readonl
   }
   for (const [path, data] of packedFiles(store)) next.set(path, data);
   if (manifest !== original) next.set("profile.json", jsonBytes(manifest));
-  await validate(next, theories);
+  await validate(next, theories, nodeNamespace);
   return next;
 }
 function patchReceipt(
@@ -425,8 +437,8 @@ function patchReceipt(
   return { ...entry, payload: { ...entry.payload, ...map(entry.payload.from, entry.payload.to) } };
 }
 /** Only exchange files belong in this map. The directory adapter excludes materials and untrusted sessions. */
-export async function pack(files: ProfileFiles, theories: readonly ConfiguredTheory[]) {
-  const { patches, graph, personal } = await validate(files, theories);
+export async function pack(files: ProfileFiles, theories: readonly ConfiguredTheory[], nodeNamespace?: NodeNamespace) {
+  const { patches, graph, personal } = await validate(files, theories, nodeNamespace);
   const archive = new Map(files);
   const kept = new Set([
     ...patches.manifests.map(([digest]) => "manifests/" + digest + ".json"),
@@ -440,9 +452,9 @@ export async function pack(files: ProfileFiles, theories: readonly ConfiguredThe
 export async function unpack(
   archive: Uint8Array,
   theories: readonly ConfiguredTheory[],
-  options: { cwd?: string } = {},
+  options: { cwd?: string; nodeNamespace?: NodeNamespace } = {},
 ) {
-  const files = await migrateProfileFiles(decodeTar(archive), theories);
+  const files = await migrateProfileFiles(decodeTar(archive), theories, options.nodeNamespace);
   if (options.cwd !== undefined)
     for (const filename of Object.values(parseManifest(files.get("profile.json")).sessions)) {
       const path = "sessions/" + filename;

@@ -16,6 +16,10 @@ import {
   migrateTheoryPatchClosure,
   PATCH_MISSIONS_PROPERTY,
   readReifiedMissions,
+  relocateGuidance,
+  relativeNodeId,
+  NO_NODE_ALIASES,
+  type NodeId,
   reifyProfileMissions,
   reifySparseView,
   releasePrecedenceKey,
@@ -41,7 +45,7 @@ import {
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { UnauthorizedError } from "@modelcontextprotocol/sdk/client/auth.js";
-import { hubBaseUrl, HubAuth, HubSignInRequired } from "./hub-auth.js";
+import { hubBaseUrl, HubAuth, HubSignInRequired, readHubNodeNamespace } from "./hub-auth.js";
 import { unpackDirectory, type ProfileDirectory } from "./directory.js";
 import { PackedPatches } from "./packed.js";
 import { object, parsePiSession } from "./sessions.js";
@@ -212,8 +216,7 @@ const captureReading = { completeTerminal: true, includeCompleteBases: true };
 
 function bundleStore(bundle: SparsePatchBundle) {
   const store = new PackedPatches();
-  for (const [d, manifest] of bundle.manifests) store.manifests.set(d, manifest);
-  for (const [d, chunk] of bundle.chunks) store.chunks.set(d, chunk);
+  store.include(bundle);
   return store;
 }
 
@@ -240,7 +243,7 @@ export function connectHub(
   const resource = base + "/mcp";
   const headers = { "User-Agent": options.userAgent ?? "@mmon-co/ncept-local/" + metadata.version };
   async function connected<T>(
-    operation: (call: <R>(name: string, args: Record<string, unknown>) => Promise<R>) => Promise<T>,
+    operation: (call: <R>(name: string, args: Record<string, unknown>) => Promise<R>, provider: HubAuth) => Promise<T>,
   ) {
     const provider = await HubAuth.open(resource, options);
     if (!provider.tokens()) throw new HubSignInRequired();
@@ -263,7 +266,7 @@ export function connectHub(
         if (result.isError) throw new Error(text || "Hub tool failed: " + name);
         const parsed: R = JSON.parse(text);
         return parsed;
-      });
+      }, provider);
     } finally {
       await client.close();
     }
@@ -298,14 +301,15 @@ export function connectHub(
       [...completeContents.values()].flatMap(contentAttachments).map((attachment) => [attachment.hash, attachment]),
     );
     const title = completeContents.get(bundle.terminal.digest)?.metadata.properties["patch:title"];
-    return connected(async (call) => {
+    return connected(async (call, provider) => {
       for (const [hash, attachment] of uploads) {
         // A complete revision can still come from a sparse reading that omitted some blobs.
         // Capture decides if the Hub can reuse those bytes or requires an upload.
         const bytes = blobs.get(hash);
         if (bytes) await upload(call, bytes, attachment.mediaType);
       }
-      const captured = await call<{ ref: ExactPatchRef }>("capture", { bundle });
+      const captured = await call<{ ref: ExactPatchRef; nodeNamespace?: unknown }>("capture", { bundle });
+      await provider.rememberNodeNamespace(captured.nodeNamespace);
       await call("name", { patchId: captured.ref.identity, digest: captured.ref.digest, version });
       await call("publish", { patchId: captured.ref.identity, version, visibility });
       return {
@@ -324,7 +328,20 @@ export function connectHub(
     async pull(address) {
       const selected = releaseAddress(address, base);
       const endpoint = selected.base + releasePath(selected.patchId, selected.version);
-      const response: unknown = await (await fetched(endpoint, { headers })).json();
+      const provider = selected.base === base ? await HubAuth.open(resource, options) : undefined;
+      const token = provider?.tokens()?.access_token;
+      const signed = token
+        ? await fetch(endpoint, {
+            headers: { ...headers, Authorization: "Bearer " + token },
+            redirect: "error",
+            cache: "no-store",
+            signal: AbortSignal.timeout(120_000),
+          })
+        : undefined;
+      const wire =
+        signed && signed.status !== 401 && signed.status !== 403 ? signed : await fetched(endpoint, { headers });
+      if (!wire.ok) throw new Error("Hub request failed (" + wire.status + "): " + (await wire.text()));
+      const response: unknown = await wire.json();
       if (!object(response) || response.patchId !== selected.patchId || response.version !== selected.version)
         throw new Error("Hub release address mismatch");
       const requirement = theoryRequirement(response.theoryRequirement);
@@ -346,6 +363,7 @@ export function connectHub(
           throw new Error("Invalid Hub base Theory requirement");
         baseRequirements.set(key, theoryRequirement(declaration.requirement));
       }
+      if (signed?.ok) await provider?.rememberNodeNamespace(response.nodeNamespace);
       const current = await profile.read();
       const theory = resolveTheory(current.manifest.theory, theories);
       let reading = { bundle, graph };
@@ -381,6 +399,14 @@ export function connectHub(
         bases: [...personal.bases.filter((ref) => ref.identity !== adopted.identity), adopted],
       };
       const suggestions = readReifiedMissions(manifest, reading.graph);
+      let aliases = NO_NODE_ALIASES;
+      if (current.nodeNamespace && suggestions.length) {
+        const store = bundleStore(current.patches);
+        store.include(reading.bundle);
+        const terminal = { identity: current.manifest.personal.identity, digest: store.add(content) };
+        aliases = (await store.notebookSelection(terminal, current.nodeNamespace)).aliases ?? NO_NODE_ALIASES;
+      }
+      const node = (id: NodeId) => relativeNodeId(aliases, id);
       const existing = new Set<string>();
       for (const entry of current.log) {
         if (!isMissionRevision(entry)) continue;
@@ -403,9 +429,9 @@ export function connectHub(
             id: `mission-${randomUUID()}`,
             statement: item.statement,
             priority: 1,
-            targets: item.targetNodes.map((node) => ({ node, provenance: adopted })),
-            ...(item.guidance === undefined ? {} : { guidance: item.guidance }),
-            ...(item.assessment === undefined ? {} : { assessment: item.assessment }),
+            targets: item.targetNodes.map((id) => ({ node: node(id), provenance: adopted })),
+            ...(item.guidance === undefined ? {} : { guidance: relocateGuidance(item.guidance, node) }),
+            ...(item.assessment === undefined ? {} : { assessment: relocateGuidance(item.assessment, node) }),
             source: {
               patch: bundle.terminal,
               version: selected.version,
@@ -432,7 +458,9 @@ export function connectHub(
         throw new Error("Patch is not in this Profile");
       const store = PackedPatches.fromFiles(await profile.files());
       const terminal = store.content(input.patch);
-      const { graph } = await resolveSparsePatch(input.patch, store);
+      const { graph } = sameExactPatchRef(input.patch, current.manifest.personal)
+        ? current
+        : await resolveSparsePatch(input.patch, store);
       for (const base of graph.patchOrder) {
         const manifest = store.manifests.get(base.digest);
         if (
@@ -528,7 +556,8 @@ export function connectHub(
         const download = await call<{ url: string }>("export_profile", {});
         return new Uint8Array(await (await fetched(download.url)).arrayBuffer());
       });
-      const imported = await validate(await unpack(archive, theories), theories);
+      const nodeNamespace = await readHubNodeNamespace(options);
+      const imported = await validate(await unpack(archive, theories, { nodeNamespace }), theories, nodeNamespace);
       const backup = profile.dir + ".backup-" + randomUUID();
       if (
         !(await confirm({
@@ -541,7 +570,7 @@ export function connectHub(
         return { missions: [], sessions: [] };
       const staging = await mkdtemp(join(dirname(profile.dir), "." + basename(profile.dir) + "-import-"));
       try {
-        await unpackDirectory(archive, staging, theories);
+        await unpackDirectory(archive, staging, theories, options);
         await rename(profile.dir, backup);
         try {
           await rename(staging, profile.dir);
@@ -554,7 +583,7 @@ export function connectHub(
       }
       // Relocate transcript headers from the staging directory to their final project.
       const { openProfile } = await import("./directory.js");
-      await openProfile(profile.dir, theories);
+      await openProfile(profile.dir, theories, { hub: options });
       return {
         missions: [
           ...new Set(

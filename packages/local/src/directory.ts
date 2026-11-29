@@ -1,5 +1,4 @@
 import { link, lstat, mkdir, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
-import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
 import { lock, lockSync } from "proper-lockfile";
@@ -49,10 +48,8 @@ import {
 
 import { PackedPatches, packedFiles } from "./packed.js";
 
-/** Account credentials never belong to a Profile or its exchange tar. */
-export function credentialsPath(home = homedir()): string {
-  return join(home, ".config", "concept", "credentials.json");
-}
+import { readHubNodeNamespace } from "./hub-auth.js";
+import type { HubOptions } from "./host.js";
 function existsError(error: unknown): boolean {
   return error instanceof Error && "code" in error && error.code === "EEXIST";
 }
@@ -181,13 +178,14 @@ async function locked<T>(dir: string, operation: () => Promise<T>): Promise<T> {
 export async function openProfile(
   dir: string,
   theories: readonly ConfiguredTheory[],
-  options: { readOnly?: boolean } = {},
+  options: { readOnly?: boolean; hub?: HubOptions } = {},
 ): Promise<ProfileDirectory> {
   dir = resolve(dir);
+  const namespace = () => readHubNodeNamespace(options.hub);
   if (!options.readOnly)
     await locked(dir, async () => {
       const stored = await filesAt(dir);
-      const initial = await migrateProfileFiles(stored, theories);
+      const initial = await migrateProfileFiles(stored, theories, await namespace());
       const legacy = parseManifest(stored.get("profile.json")).format === 1;
       if (legacy)
         for (const folder of ["manifests", "chunks"]) {
@@ -235,10 +233,10 @@ export async function openProfile(
         // An older stored pin can migrate in memory without changing the live files.
       }
     }
-    return migrateProfileFiles(stored, theories);
+    return migrateProfileFiles(stored, theories, await namespace());
   }
   async function read(): Promise<ValidatedProfile> {
-    return validate(await files(), theories);
+    return validate(await files(), theories, await namespace());
   }
   async function manifestWith(change: Partial<ProfileManifest>): Promise<void> {
     const files = await filesAt(dir);
@@ -252,7 +250,7 @@ export async function openProfile(
       const path = "sessions/" + filename;
       if (!files.has(path)) files.set(path, await regular(dir, path));
     }
-    await validate(files, theories);
+    await validate(files, theories, await namespace());
     const bytes = files.get("profile.json");
     if (bytes) await atomic(dir, "profile.json", bytes);
   }
@@ -293,7 +291,7 @@ export async function openProfile(
         const parts = packedFiles(store);
         for (const [path, data] of parts) files.set(path, data);
         files.set("profile.json", jsonBytes({ ...parseManifest(files.get("profile.json")), personal: revision.ref }));
-        await validate(files, theories);
+        await validate(files, theories, await namespace());
         for (const [path, data] of parts) await immutable(dir, path, data);
         return revision.ref;
       }),
@@ -324,7 +322,7 @@ export async function openProfile(
         await register(surface, filename, options);
         return filename;
       }),
-    pack: async () => pack(await files(), theories),
+    pack: async () => pack(await files(), theories, await namespace()),
   };
 }
 /** Unpack into a new Profile, leaving unrelated project files alone and never following links. */
@@ -332,9 +330,10 @@ export async function unpackDirectory(
   archive: Uint8Array,
   dir: string,
   theories: readonly ConfiguredTheory[],
+  hub?: HubOptions,
 ): Promise<ProfileDirectory> {
   dir = resolve(dir);
-  const files = await unpack(archive, theories, { cwd: dir });
+  const files = await unpack(archive, theories, { cwd: dir, nodeNamespace: await readHubNodeNamespace(hub) });
   await mkdir(dir, { recursive: true });
   // Exclusive creation of reserved directories avoids merging with old data or symlink trees.
   for (const folder of ["manifests", "chunks", "blobs", "sessions"]) await mkdir(join(dir, folder));
@@ -344,5 +343,5 @@ export async function unpackDirectory(
   const manifest = files.get("profile.json");
   if (manifest) await writeFile(join(dir, "profile.json"), manifest, { flag: "wx" });
   await mkdir(join(dir, "materials"), { recursive: true });
-  return openProfile(dir, theories);
+  return openProfile(dir, theories, { hub });
 }
