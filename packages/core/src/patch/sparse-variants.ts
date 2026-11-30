@@ -11,7 +11,7 @@ import {
   type BaseSet,
   type StoredBaseResolution,
 } from "./base-resolution.js";
-import { PatchCompileError } from "./errors.js";
+import { PatchCompileError, SparsePatchStoreError } from "./errors.js";
 import { prepareNotebookReplay, type NotebookReplayRequest } from "./prepared-replay.js";
 import {
   packPatchContent,
@@ -139,7 +139,7 @@ async function decodeVariant<T>(read: () => Promise<T>): Promise<T> {
   try {
     return await read();
   } catch (error) {
-    if (error instanceof PatchCompileError) throw error;
+    if (error instanceof PatchCompileError || error instanceof SparsePatchStoreError) throw error;
     return invalid(String(error));
   }
 }

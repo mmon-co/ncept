@@ -34,6 +34,9 @@ export class PatchCompileError extends Error {
   }
 }
 
+/** A backing-store refusal bypasses variant content fallback. */
+export class SparsePatchStoreError extends Error {}
+
 export class EdgeEndpointConflict extends PatchCompileError {
   constructor(
     readonly first: StructureEdge,
