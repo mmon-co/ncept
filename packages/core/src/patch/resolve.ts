@@ -1,5 +1,5 @@
 import { satisfiesVersionRange } from "../version_range.js";
-import { takeBase } from "./select.js";
+import { maskSensitiveQuery, takeBase } from "./select.js";
 import { relocateOperation, relocateOperations, relocateBaseTake } from "./copy.js";
 import { relocateMissionSuggestions } from "./missions.js";
 import {
@@ -14,18 +14,12 @@ import { canonicalJson } from "../digest.js";
 import { candidateRevision } from "./release.js";
 import {
   canonicalMaterial,
+  materialBodyError,
   reachableMaterials,
   requireAcyclicMaterialDependencies,
   validateMaterialDependencies,
 } from "./material.js";
-import {
-  discoveryTags,
-  isAttachment,
-  isMaterialMeta,
-  metadataSubjectKey,
-  sameMetadataSubjects,
-  validateMetadataProperties,
-} from "./metadata.js";
+import { discoveryTags, metadataSubjectKey, sameMetadataSubjects, validateMetadataProperties } from "./metadata.js";
 import { EdgeEndpointConflict, PatchCompileError, StaleMaskTargetError } from "./errors.js";
 import type {
   BaseRef,
@@ -144,7 +138,7 @@ function describeMask(mask: ExactContributionMask): string {
   return `${mask.source.identity}@${exactRelease(mask.source)} operation ${mask.operationIndex} ${mask.entity.kind} '${mask.entity.id}'${property}`;
 }
 
-function staleMask(owner: ExactPatchRef, mask: ExactContributionMask, reason: string): never {
+export function staleMask(owner: ExactPatchRef, mask: ExactContributionMask, reason: string): never {
   throw new StaleMaskTargetError(
     owner,
     `Patch ${owner.identity}@${exactRelease(owner)} has stale mask target ${describeMask(mask)}: ${reason}`,
@@ -156,13 +150,18 @@ function validateMaskTarget(
   mask: ExactContributionMask,
   appliedRevisions: ReadonlyMap<string, PatchRevision>,
   aliases: NodeAliases,
+  operationCount?: ResolutionPlanHooks["operationCount"],
 ): void {
   const source = appliedRevisions.get(exactPatchRefKey(mask.source));
   if (source === undefined) staleMask(owner, mask, "the exact source is not available earlier in scope");
   if (!Number.isInteger(mask.operationIndex) || mask.operationIndex < 0)
     staleMask(owner, mask, "the operation index is invalid");
+  if (mask.operationIndex >= (operationCount?.(source) ?? source.delta.operations.length))
+    staleMask(owner, mask, "the source operation does not exist");
   const operation = source.delta.operations[mask.operationIndex];
-  if (operation === undefined) staleMask(owner, mask, "the source operation does not exist");
+  // Sparse planning leaves unread metadata operations as holes. It reads every page of a masked
+  // metadata set, so an unread operation contributes some other entity.
+  if (operation === undefined) staleMask(owner, mask, "the source operation contributes to a different entity");
 
   const matches = matchesMask(operation, mask, aliases);
   if (!matches) staleMask(owner, mask, "the source operation contributes to a different entity");
@@ -217,8 +216,9 @@ function registerMask(
   maskedContributions: Set<string>,
   maskedProperties: Set<string>,
   aliases: NodeAliases,
+  operationCount?: ResolutionPlanHooks["operationCount"],
 ): void {
-  validateMaskTarget(owner, mask, appliedRevisions, aliases);
+  validateMaskTarget(owner, mask, appliedRevisions, aliases, operationCount);
   if (mask.property === undefined) {
     maskedContributions.add(contributionKey(mask.source, mask.operationIndex));
     return;
@@ -577,6 +577,7 @@ interface ContributionCollection {
     Contribution<Extract<SemanticOperation, { kind: "add-material" | "edit-material" | "remove-material" }>>[]
   >;
   readonly tags: TaggedSet[];
+  readonly operationCount?: ResolutionPlanHooks["operationCount"];
   readonly masked: Set<string>;
   readonly maskedProperties: Set<string>;
   readonly appliedRevisions: Map<string, PatchRevision>;
@@ -622,6 +623,7 @@ function collectOperation(
       collection.masked,
       collection.maskedProperties,
       aliases,
+      collection.operationCount,
     );
   }
 }
@@ -777,8 +779,39 @@ function resolveBundle(
   return resolution;
 }
 
+/** Only the derivation replay may keep going past a repairable terminal refusal. */
+export interface ResolutionInspection {
+  taken?(
+    index: number,
+    base: BaseRef,
+    graph: ResolvedGraph,
+    source: Export,
+    empty: Export,
+    scopes: ReadonlyMap<string, Export>,
+  ): void;
+  staticExport?(path: Export, order: readonly ExactPatchRef[], scopes: ReadonlyMap<string, Export>): void;
+  cycle(this: void, error: PatchCompileError, region: readonly string[]): void;
+  revision(revision: PatchRevision, scoped?: Export): void;
+  refusal(
+    kind: keyof Pick<ResolvedGraph, "edges" | "metadataSets" | "materials" | "tags">,
+    id: string,
+    error: PatchCompileError,
+  ): void;
+  operation(revision: PatchRevision, index: number, operation: SemanticOperation, scoped?: Export): void;
+}
 export interface ResolutionPlanHooks {
-  readonly plan?: (path: Export, replay: () => VariantResolution) => void;
+  /** Authored index bound when planning with only part of a revision's operations. */
+  readonly operationCount?: (source: PatchRevision) => number;
+  /** Masks already applied by revisions replay represents only in part (stored base rows). */
+  readonly masks?: (terminal: ExactPatchRef) => ExactContributionMask[] | undefined;
+  /** A pre-narrowed export for this specific adoption edge. */
+  readonly baseExport?: (owner: PatchRevision, baseIndex: number) => Export | undefined;
+  /** Projected own operations when the authored array also supplies operations for other paths. */
+  readonly ownOperations?: (owner: PatchRevision) => Map<number, SemanticOperation> | undefined;
+  readonly discoveryOwns?: (name: string, source: ContributionProvenance) => boolean | undefined;
+  readonly inspectTerminal?: ResolutionInspection;
+  readonly inspectMetadataSet?: (chain: ContributionProvenance[], reason: "dropped" | "dangling") => void;
+  readonly plan?: (path: Export, replay: () => VariantResolution, hydrate: Export[]) => void;
   readonly demand?: (revision: PatchRevision) => readonly SemanticOperation[];
   readonly beforeTake?: (
     graph: ResolvedGraph,
@@ -802,7 +835,7 @@ export function resolveBundleUncached(
     ? new Map(Array.from(aliases, ([qualified, relative]) => [relative, qualified]))
     : undefined;
   const storedNode = (id: NodeId) => stored?.get(id) ?? id;
-  const resolve = (terminal: ExactPatchRef, path?: Export, names = aliases) =>
+  const resolve = (terminal: ExactPatchRef, path?: Export, names = aliases, inspect?: ResolutionInspection) =>
     resolveOrdered(
       terminal,
       path ? { ...ordered, revisions: ordered.revisions.filter((r) => path.has(r)) } : ordered,
@@ -812,6 +845,10 @@ export function resolveBundleUncached(
       path,
       exports,
       names,
+      inspect,
+      hooks?.operationCount,
+      { masks: hooks?.masks?.(terminal), discoveryOwns: hooks?.discoveryOwns },
+      hooks?.inspectMetadataSet,
     );
   if (
     !hooks &&
@@ -845,26 +882,44 @@ export function resolveBundleUncached(
     hooks?.beforeTake?.(graph, storedTake, storedReferences);
     return narrowExport(source, takeBase(graph, storedTake, storedReferences));
   };
+  const terminalBases = selectedRevisions.get(exactPatchRefKey(bundle.terminal))?.bases ?? [];
+  const inspect = hooks?.inspectTerminal;
+  const sensitive = (b: BaseRef) =>
+    typeof b.take === "object" && b.take.kind === "needed" && b.take.include && maskSensitiveQuery(b.take.include);
+  const staticPath: Export | undefined = inspect?.staticExport && terminalBases.some(sensitive) ? new Map() : undefined;
+  const taken: { index: number; base: BaseRef; ref: ExactPatchRef; source: Export }[] = [];
   for (const revision of ordered.revisions) {
     const path: Export = new Map();
-    for (const base of revision.bases) {
+    for (const [index, base] of revision.bases.entries()) {
       const ref = selection?.get(base.identity) ?? base,
         key = exactPatchRefKey(ref),
         source = exports.get(key);
       if (!source) throw new PatchCompileError("invalid-bundle", "missing base export");
-      if (base.take === undefined) joinExport(path, source);
-      else {
+      const prepared = hooks?.baseExport?.(revision, index);
+      let narrowed = prepared ?? source;
+      if (!prepared && base.take !== undefined) {
         const graph = graphs.get(key) ?? resolve(ref, source, NO_NODE_ALIASES).graph;
         graphs.set(key, graph);
-        const names = sameExactPatchRef(revision.ref, bundle.terminal) ? aliases : NO_NODE_ALIASES;
-        joinExport(
-          path,
-          narrow(source, graph, base.take, hooks?.demand?.(revision) ?? revision.delta.operations, names),
+        narrowed = narrow(
+          source,
+          graph,
+          base.take,
+          hooks?.demand?.(revision) ?? revision.delta.operations,
+          sameExactPatchRef(revision.ref, bundle.terminal) ? aliases : NO_NODE_ALIASES,
         );
+        if (inspect?.taken && sameExactPatchRef(revision.ref, bundle.terminal))
+          taken.push({ index, base, ref, source });
       }
+      joinExport(path, narrowed);
+      if (staticPath && sameExactPatchRef(revision.ref, bundle.terminal) && !sensitive(base))
+        joinExport(staticPath, narrowed);
     }
-    const own = new Map<number, SemanticOperation>();
-    revision.delta.operations.forEach((op, i) => own.set(i, op));
+    let own = hooks?.ownOperations?.(revision);
+    if (!own) {
+      const ops = new Map<number, SemanticOperation>();
+      revision.delta.operations.forEach((op, i) => ops.set(i, op));
+      own = ops;
+    }
     path.set(revision, own);
     exports.set(exactPatchRefKey(revision.ref), path);
   }
@@ -880,12 +935,25 @@ export function resolveBundleUncached(
           : source,
       );
   }
-  const replay = () => resolve(bundle.terminal, path);
-  hooks?.plan?.(path, replay);
+  const replay = () => {
+    for (const { index, base, ref, source } of taken) {
+      if (!base.take) continue;
+      const graph = resolve(ref, source, NO_NODE_ALIASES).graph;
+      inspect?.taken?.(index, base, graph, source, narrowExport(source, takeBase(graph, base.take, [])), exports);
+    }
+    if (staticPath)
+      inspect?.staticExport?.(
+        staticPath,
+        ordered.revisions.map((r) => r.ref),
+        exports,
+      );
+    return resolve(bundle.terminal, path, aliases, inspect);
+  };
+  hooks?.plan?.(path, replay, [...new Set(taken.map((t) => t.source)), ...(staticPath ? [staticPath] : [])]);
   return replay();
 }
 
-function resolveOrdered(
+export function resolveOrdered(
   terminal: ExactPatchRef,
   ordered: ReturnType<typeof orderRevisions>,
   availablePlaygrounds?: ReadonlySet<string>,
@@ -894,6 +962,13 @@ function resolveOrdered(
   path?: Export,
   exports?: ReadonlyMap<string, Export>,
   aliases = NO_NODE_ALIASES,
+  inspect?: ResolutionInspection,
+  operationCount?: ResolutionPlanHooks["operationCount"],
+  overlay?: {
+    masks?: ExactContributionMask[];
+    discoveryOwns?(name: string, source: ContributionProvenance): boolean | undefined;
+  },
+  inspectMetadataSet?: ResolutionPlanHooks["inspectMetadataSet"],
 ): VariantResolution {
   const staleMasks: ExactContributionMask[] = [];
   const orderedRevisions = ordered.revisions;
@@ -906,8 +981,13 @@ function resolveOrdered(
     masked: new Set(),
     maskedProperties: new Set(),
     appliedRevisions: new Map(),
+    operationCount,
   };
 
+  for (const mask of overlay?.masks ?? []) {
+    if (mask.property === undefined) collection.masked.add(contributionKey(mask.source, mask.operationIndex));
+    else collection.maskedProperties.add(maskedPropertyKey(mask.source, mask.operationIndex, mask.property));
+  }
   const readNode = (id: NodeId) => relativeNodeId(aliases, id);
   const read = (owner: ExactPatchRef, op: SemanticOperation) =>
     aliases.size && !sameExactPatchRef(owner, terminal) ? relocateOperation(op, readNode) : op;
@@ -915,6 +995,7 @@ function resolveOrdered(
   for (const revision of orderedRevisions) {
     const own = sameExactPatchRef(revision.ref, terminal);
     const maskAliases = own ? aliases : NO_NODE_ALIASES;
+    inspect?.revision(revision, exports?.get(exactPatchRefKey(revision.ref)));
     validateMetadataProperties(revision.metadata.properties);
     revision.delta.operations.forEach((operation) => {
       if (operation.kind === "add-metadata-set") validateMetadataProperties(operation.metadataSet.properties);
@@ -936,6 +1017,12 @@ function resolveOrdered(
             staleMasks.push(mask);
             return;
           }
+          inspect?.operation(
+            revision,
+            index,
+            { kind: "mask-contribution", mask: replacement },
+            exports?.get(exactPatchRefKey(revision.ref)),
+          );
           collectOperation(
             revision.ref,
             { kind: "mask-contribution", mask: replacement },
@@ -946,11 +1033,16 @@ function resolveOrdered(
           return;
         }
       }
+      if (operation) inspect?.operation(revision, index, operation, exports?.get(exactPatchRefKey(revision.ref)));
       if (operation) collectOperation(revision.ref, read(revision.ref, operation), index, collection, maskAliases);
     });
     collection.appliedRevisions.set(exactPatchRefKey(revision.ref), revision);
   }
 
+  const refuse: ResolutionInspection["refusal"] = (kind, id, error) => {
+    if (!inspect) throw error;
+    inspect.refusal(kind, id, error);
+  };
   const nodeContributions = collection.nodes;
   const edgeContributions = collection.edges;
   const metadataContributions = collection.metadataSets;
@@ -1004,7 +1096,7 @@ function resolveOrdered(
       continue;
     }
     const conflict = active.find(({ value }) => value.from !== first.value.from || value.to !== first.value.to);
-    if (conflict) throw new EdgeEndpointConflict(first.value, conflict.value);
+    if (conflict) refuse("edges", id, new EdgeEndpointConflict(first.value, conflict.value));
     edges.set(id, last.value);
     edgeProvenance.set(
       id,
@@ -1049,11 +1141,16 @@ function resolveOrdered(
               )
             : sameMetadataSubjects(prior[0]?.authored ?? op.metadataSet, op.metadataSet));
         if (!valid)
-          throw new PatchCompileError(
-            "incompatible-contribution",
-            `metadata set '${id}' cannot change attachment subjects`,
+          refuse(
+            "metadataSets",
+            id,
+            new PatchCompileError(
+              "incompatible-contribution",
+              `metadata set '${id}' cannot change attachment subjects`,
+            ),
           );
-        prior.push({ owner, index: provenance.operationIndex, authored: op.metadataSet });
+        if (owner && op?.kind === "add-metadata-set")
+          prior.push({ owner, index: provenance.operationIndex, authored: op.metadataSet });
       }
       const kept = new Set(active.flatMap(({ value }) => value.subjects.map(metadataSubjectKey)));
       reached = [
@@ -1071,7 +1168,13 @@ function resolveOrdered(
         !(subject.kind === "node" && removedNodes.has(subject.id)) &&
         !(subject.kind === "edge" && removedEdges.has(subject.id)),
     );
-    if (subjects.length === 0 && last.value.subjects.length > 0) continue;
+    if (subjects.length === 0 && last.value.subjects.length > 0) {
+      inspectMetadataSet?.(
+        active.map(({ provenance }) => provenance),
+        "dropped",
+      );
+      continue;
+    }
     const merged = mergeMetadataProperties(active, maskedProperties);
     metadataSets.set(id, { ...last.value, subjects, properties: merged.properties });
     metadataProvenance.set(
@@ -1090,7 +1193,11 @@ function resolveOrdered(
         const material = canonicalMaterial(value.material);
         const own = sameExactPatchRef(provenance.patch, terminal);
         if (current && !(own && ownPublished) && canonicalJson(current) !== canonicalJson(material))
-          throw new PatchCompileError("incompatible-contribution", `material ${key} has conflicting additions`);
+          refuse(
+            "materials",
+            key,
+            new PatchCompileError("incompatible-contribution", `material ${key} has conflicting additions`),
+          );
         // A take can narrow away the Node that marks this published copy as the Notebook's own.
         const original =
           aliases.size && !own
@@ -1103,12 +1210,20 @@ function resolveOrdered(
         chain.push(provenance);
       } else if (value.kind === "edit-material") {
         if (!current)
-          throw new PatchCompileError("incompatible-contribution", `material ${key} does not exist to edit`);
+          refuse(
+            "materials",
+            key,
+            new PatchCompileError("incompatible-contribution", `material ${key} does not exist to edit`),
+          );
         current = canonicalMaterial(value.material);
         chain.push(provenance);
       } else {
         if (!current)
-          throw new PatchCompileError("incompatible-contribution", `material ${key} does not exist to remove`);
+          refuse(
+            "materials",
+            key,
+            new PatchCompileError("incompatible-contribution", `material ${key} does not exist to remove`),
+          );
         current = undefined;
         chain = [];
         ownPublished = true;
@@ -1129,7 +1244,7 @@ function resolveOrdered(
       return material;
     });
   }
-  requireAcyclicMaterialDependencies(materials);
+  requireAcyclicMaterialDependencies(materials, inspect?.cycle);
   materials.sort((a, b) => materialKey(a).localeCompare(materialKey(b)));
   for (const contribution of tagContributions) {
     const existing = tags.get(contribution.name);
@@ -1152,6 +1267,8 @@ function resolveOrdered(
     const closure = ordered.closure.get(exactPatchRefKey(revision.ref)) ?? new Set();
     const scoped = exports?.get(exactPatchRefKey(revision.ref));
     const owns = (source: ContributionProvenance) => {
+      const stored = overlay?.discoveryOwns?.("patch:" + revision.ref.identity + ":" + labels[0], source);
+      if (stored !== undefined) return stored;
       const key = exactPatchRefKey(source.patch);
       const owner = collection.appliedRevisions.get(key);
       return scoped ? owner && scoped.get(owner)?.has(source.operationIndex) : closure.has(key);
@@ -1173,32 +1290,33 @@ function resolveOrdered(
   }
 
   for (const material of materials) {
-    const { onDemand }: { onDemand?: unknown } = material;
+    const error = materialBodyError(material);
+    if (error) refuse("materials", materialKey(material), error);
     if (
-      !material.playground.trim() ||
-      !material.type.trim() ||
-      !material.id.trim() ||
-      !isAttachment(material.content) ||
-      !isMaterialMeta(material.meta) ||
-      (onDemand !== undefined && onDemand !== true)
+      Array.isArray(material.about) &&
+      (new Set(material.about).size !== material.about.length || material.about.some((id) => !nodes.has(id)))
     )
-      throw new PatchCompileError("invalid-bundle", `invalid material ${materialKey(material)}`);
-    if (!Array.isArray(material.about))
-      throw new PatchCompileError("invalid-bundle", `invalid material ${materialKey(material)}: about must be a list`);
-    if (new Set(material.about).size !== material.about.length || material.about.some((id) => !nodes.has(id)))
-      throw new PatchCompileError(
-        "dangling-material",
-        `material ${materialKey(material)} targets missing or repeated Nodes`,
-        materialProvenance.get(materialKey(material))?.at(-1)?.patch,
-        material,
+      refuse(
+        "materials",
+        materialKey(material),
+        new PatchCompileError(
+          "dangling-material",
+          `material ${materialKey(material)} targets missing or repeated Nodes`,
+          materialProvenance.get(materialKey(material))?.at(-1)?.patch,
+          material,
+        ),
       );
   }
   for (const edge of edges.values())
     if (!nodes.has(edge.from) || !nodes.has(edge.to))
-      throw new PatchCompileError(
-        "dangling-edge",
-        `edge '${edge.id}' has missing endpoints`,
-        edgeProvenance.get(edge.id)?.at(-1)?.patch,
+      refuse(
+        "edges",
+        edge.id,
+        new PatchCompileError(
+          "dangling-edge",
+          `edge '${edge.id}' has missing endpoints`,
+          edgeProvenance.get(edge.id)?.at(-1)?.patch,
+        ),
       );
   for (const set of metadataSets.values())
     for (const subject of set.subjects) {
@@ -1208,11 +1326,17 @@ function resolveOrdered(
           : subject.kind === "node"
             ? nodes.has(subject.id)
             : edges.has(subject.id);
-      if (!present)
-        throw new PatchCompileError(
-          "dangling-metadata",
-          `metadata set '${set.id}' targets missing ${subject.kind} '${subject.kind === "tag" ? subject.name : subject.id}'`,
+      if (!present) {
+        inspectMetadataSet?.(metadataProvenance.get(set.id) ?? [], "dangling");
+        refuse(
+          "metadataSets",
+          set.id,
+          new PatchCompileError(
+            "dangling-metadata",
+            `metadata set '${set.id}' targets missing ${subject.kind} '${subject.kind === "tag" ? subject.name : subject.id}'`,
+          ),
         );
+      }
     }
   for (const tag of tags.values()) {
     const dangling = [
@@ -1221,7 +1345,11 @@ function resolveOrdered(
       ...tag.metadataSets.filter((id) => !metadataSets.has(id)),
     ];
     if (dangling.length > 0)
-      throw new PatchCompileError("dangling-tag", `tag '${tag.name}' targets missing entity '${dangling[0]}'`);
+      refuse(
+        "tags",
+        tag.name,
+        new PatchCompileError("dangling-tag", `tag '${tag.name}' targets missing entity '${dangling[0]}'`),
+      );
   }
 
   const patchMetadata: Record<PatchId, PatchMetadata> = {};

@@ -1,4 +1,18 @@
+import {
+  baseSetTerminal,
+  deriveBaseResolution,
+  readBaseClosure,
+  importsWholeClosure,
+  operationEntity,
+  readBaseEntity,
+  readBaseResolutionState,
+  type BaseResolutionReader,
+  type BaseResolutionState,
+  type BaseSet,
+  type StoredBaseResolution,
+} from "./base-resolution.js";
 import { PatchCompileError } from "./errors.js";
+import { prepareNotebookReplay, type NotebookReplayRequest } from "./prepared-replay.js";
 import {
   packPatchContent,
   packedPatchReader,
@@ -9,6 +23,7 @@ import {
 import {
   exactPatchRefKey,
   materialKey,
+  type NodeId,
   sameExactPatchRef,
   type BaseRef,
   type ExactContributionMask,
@@ -17,20 +32,31 @@ import {
   type PatchRevision,
   type SemanticOperation as Op,
 } from "./model.js";
+import { canonicalJson } from "../digest.js";
 import {
   contributedValue,
   matchesMask,
   rebaseVariantOperations,
+  resolveBundleUncached,
   variantClaimMatches,
   type VariantResolution,
 } from "./resolve.js";
 import {
+  resolveNotebookOverlay,
+  resolveWithheldNotebookOverlay,
+  type NotebookOverlay,
+  type PreparedNotebookReplay,
+} from "./notebook-overlay.js";
+import {
+  maskComparable,
   projectedMaterial,
+  UnsupportedStandIns,
   readSparseManifest,
   readSparseOperationPage,
   readSparseStructure,
   resolveSparsePatchView,
   sparseReader,
+  sparseTakeDemand,
   type SparsePatchInput,
   type SparsePatchStore,
   type SparseResolutionOptions,
@@ -55,7 +81,7 @@ function view(input: SparsePatchInput): View {
   };
 }
 
-function merge(terminal: ExactPatchRef, views: readonly View[]): View {
+function merge(terminal: ExactPatchRef, views: readonly Omit<View, "terminal">[]): View {
   const overrides = new Map<string, PatchManifest>();
   for (const read of views) for (const [key, manifest] of read.overrides) overrides.set(key, manifest);
   return {
@@ -146,6 +172,27 @@ async function targets(
   return { ref, metadata: m.metadata, bases: m.bases, delta: { operations } };
 }
 
+function masks(revision: PatchRevision) {
+  return revision.delta.operations.flatMap((op) => (op.kind === "mask-contribution" ? [op.mask] : []));
+}
+
+async function stackMasks(
+  owner: PatchRevision,
+  lower: readonly ExactPatchRef[],
+  readTargets: (ref: ExactPatchRef, masks: readonly ExactContributionMask[]) => Promise<readonly Op[]>,
+): Promise<PatchRevision> {
+  const requested = masks(owner);
+  if (!requested.length) return owner;
+  const operations = [...owner.delta.operations];
+  for (const ref of lower)
+    (await readTargets(ref, requested)).forEach((op, operationIndex) => {
+      for (const mask of requested)
+        if (matchesMask(op, mask) && contributedValue(op, mask) !== undefined)
+          operations.push({ kind: "mask-contribution", mask: { ...mask, source: ref, operationIndex } });
+    });
+  return { ...owner, delta: { operations } };
+}
+
 interface Overlay {
   readonly read: View;
   readonly staleMasks: readonly ExactContributionMask[];
@@ -170,8 +217,6 @@ async function overlay(
     ...(await unpackPatchContentAsync(m, (d) => variant.store.getChunk(d, variant.terminal.digest))),
     ref: variant.terminal,
   };
-  const masks = (revision: PatchRevision) =>
-    revision.delta.operations.flatMap((op) => (op.kind === "mask-contribution" ? [op.mask] : []));
   let staleMasks: readonly ExactContributionMask[] = [];
   const sourceGraph = (await resolve(source, options, true)).graph;
   if (rebasing) {
@@ -198,18 +243,11 @@ async function overlay(
       (ref) => !sourceRefs.has(exactPatchRefKey(ref)),
     );
     if (lower.some((ref) => sameExactPatchRef(ref, owner.ref))) return { read: stacked, staleMasks: [] };
-    const requested = masks(owner);
-    const overrides: Op[] = [];
-    for (const ref of lower) {
-      if (!requested.length) break;
-      const revision = await targets(stacked, ref, requested);
-      revision.delta.operations.forEach((op, operationIndex) => {
-        for (const mask of requested)
-          if (matchesMask(op, mask) && contributedValue(op, mask) !== undefined)
-            overrides.push({ kind: "mask-contribution", mask: { ...mask, source: ref, operationIndex } });
-      });
-    }
-    owner = { ...owner, delta: { operations: [...owner.delta.operations, ...overrides] } };
+    owner = await stackMasks(
+      owner,
+      lower,
+      async (ref, requested) => (await targets(stacked, ref, requested)).delta.operations,
+    );
   }
   owner = {
     ...owner,
@@ -306,6 +344,380 @@ export async function resolveSparsePatchWithVariants(
 
 function replaceBase(bases: readonly BaseRef[], source: ExactPatchRef, replacement: ExactPatchRef) {
   return bases.map((base) => (sameExactPatchRef(base, source) ? { ...base, ...replacement } : base));
+}
+
+/** A variant layer by exact refs, so a prefix of layers names a Notebook-independent derivation. */
+export interface VariantLayerRefs {
+  readonly source: ExactPatchRef;
+  readonly variants: readonly ExactPatchRef[];
+  readonly sourceVersion: string;
+}
+/** A stored set with its layers' variants, in order, standing in for their sources. */
+export interface VariantPrefixSet extends BaseSet {
+  readonly layers: readonly VariantLayerRefs[];
+}
+
+/** Each prefix of the layers' variants over set, one variant at a time, shortest first: the first
+ * is set itself. Layers whose source set does not name directly read as they would without variants. */
+export function variantPrefixSets(set: BaseSet, layers: readonly VariantLayerRefs[]): VariantPrefixSet[] {
+  const applied = layers.filter((l) => set.bases.some((b) => sameExactPatchRef(b, l.source)));
+  const prefixes: VariantPrefixSet[] = [{ bases: set.bases, layers: [] }];
+  applied.forEach((layer, i) => {
+    for (let n = 1; n <= layer.variants.length; n++)
+      prefixes.push({
+        bases: set.bases,
+        layers: [...applied.slice(0, i), { ...layer, variants: layer.variants.slice(0, n) }],
+      });
+  });
+  return prefixes;
+}
+
+async function variantPrefixView(prefix: VariantPrefixSet, store: SparsePatchStore) {
+  let bases = prefix.bases;
+  const views: View[] = [],
+    staleMasks: ExactContributionMask[] = [];
+  for (const layer of prefix.layers) {
+    if (!bases.some((b) => sameExactPatchRef(b, layer.source))) continue;
+    const source = view({ terminal: layer.source, store });
+    const variants = layer.variants.map((terminal) => ({ terminal, store }));
+    const { latest } = await stack({ source, variants, sourceVersion: layer.sourceVersion }, source, {});
+    if (latest.read === source) continue;
+    bases = replaceBase(bases, layer.source, latest.read.terminal);
+    views.push(latest.read);
+    staleMasks.push(...latest.staleMasks);
+  }
+  const { overrides, store: read } = merge(baseSetTerminal({ bases }).ref, [...views, { store, overrides: new Map() }]);
+  return { set: { bases }, store: read, overrides, staleMasks };
+}
+
+/** Store the resolution with each valid stack standing in for its source. */
+export async function deriveVariantPrefix(
+  prefix: VariantPrefixSet,
+  store: SparsePatchStore,
+): Promise<StoredBaseResolution> {
+  const view = await variantPrefixView(prefix, store);
+  return deriveBaseResolution(view.set, view.store, view);
+}
+
+/** Prepare sparse import edges against the same virtual revisions the prefix stores. */
+export async function prepareVariantPrefixReplay(
+  prefix: VariantPrefixSet,
+  request: NotebookReplayRequest,
+  store: SparsePatchStore,
+): Promise<PreparedNotebookReplay> {
+  const view = await variantPrefixView(prefix, store);
+  return prepareNotebookReplay(view.set, request, view.store, view.overrides);
+}
+
+function storedBases(state: BaseResolutionState) {
+  return state.patchBases[exactPatchRefKey(state.terminal)] ?? invalid("missing base set bases");
+}
+
+/** The Notebook's own direct takes and partial imports, with the prefix's stored replacements. */
+export async function variantReadingBases(
+  original: BaseSet,
+  prefix: BaseResolutionReader,
+  bases: readonly BaseRef[],
+): Promise<readonly BaseRef[]> {
+  return replaceReadingBases(original, storedBases(await readBaseResolutionState(prefix)), bases);
+}
+
+function replaceReadingBases(original: BaseSet, replaced: readonly BaseRef[], bases: readonly BaseRef[]) {
+  const replacement = new Map(original.bases.map((b, i) => [exactPatchRefKey(b), replaced[i]]));
+  return bases.map((b) => {
+    const r = replacement.get(exactPatchRefKey(b));
+    return r ? { ...b, identity: r.identity, digest: r.digest } : b;
+  });
+}
+
+export interface VariantPrefixReading {
+  readonly base: BaseResolutionReader;
+  readonly prepared?: PreparedNotebookReplay;
+}
+function resolvePrefixReading(
+  terminal: ExactPatchRef,
+  store: SparsePatchStore,
+  prefix: VariantPrefixReading,
+  bases: readonly BaseRef[],
+  withheld: boolean,
+  working?: ExactPatchRef,
+  workingManifest?: PatchManifest,
+) {
+  return withheld
+    ? resolveWithheldNotebookOverlay(terminal, store, prefix.base, bases, prefix.prepared, working, workingManifest)
+    : resolveNotebookOverlay(terminal, store, prefix.base, prefix.prepared, bases, working, workingManifest);
+}
+
+/** Try a ready prefix against an already-compiled untranslated Notebook. */
+export async function tryVariantPrefixOverlay(
+  terminal: ExactPatchRef,
+  store: SparsePatchStore,
+  original: BaseSet,
+  prefix: VariantPrefixReading,
+  availableBases?: readonly BaseRef[],
+) {
+  const bases = availableBases ?? (await readSparseManifest(store, terminal)).bases;
+  const replaced = await variantReadingBases(original, prefix.base, bases);
+  try {
+    const overlay = await resolvePrefixReading(terminal, store, prefix, replaced, availableBases !== undefined);
+    return { ...prefix, overlay };
+  } catch (error) {
+    if (!(error instanceof PatchCompileError)) throw error;
+  }
+}
+
+function closureKeys(patchBases: Readonly<Record<string, readonly BaseRef[]>>, roots: readonly ExactPatchRef[]) {
+  const seen = new Set<string>();
+  for (const stack = [...roots]; stack.length;) {
+    const ref = stack.pop();
+    if (!ref || seen.has(exactPatchRefKey(ref))) continue;
+    seen.add(exactPatchRefKey(ref));
+    stack.push(...(patchBases[exactPatchRefKey(ref)] ?? []));
+  }
+  return seen;
+}
+
+/**
+ * overlay()'s rebased and stacked owner, from the stored prefix below it instead of whole source
+ * and lower-variant reads: stored targets carry the authored operations masks compare, and node
+ * rows stand in for the source graph's membership. Only the old base's mask targets are read.
+ */
+async function storedOwner(
+  base: BaseResolutionReader,
+  state: BaseResolutionState,
+  reading: View,
+  m: PatchManifest,
+  authoredBase: ExactPatchRef,
+  source: ExactPatchRef,
+  stacked: ExactPatchRef,
+  lower: readonly ExactPatchRef[],
+) {
+  const rows = new Map<string, ReturnType<typeof readBaseEntity>>();
+  const row = (mask: ExactContributionMask) => {
+    const [kind, id] = operationEntity({ kind: "mask-contribution", mask });
+    const key = kind + "\0" + id;
+    let value = rows.get(key);
+    if (!value) rows.set(key, (value = readBaseEntity(base, kind, id)));
+    return value;
+  };
+  // What targets() reads from a whole revision: its authored operations on each mask's entity.
+  async function authoredTargets(ref: ExactPatchRef, masks: readonly ExactContributionMask[]) {
+    const operations: Op[] = [];
+    for (const mask of masks) {
+      const entry = await row(mask);
+      for (const { provenance: p, operation } of entry?.targets ?? []) {
+        if (!sameExactPatchRef(p.patch, ref)) continue;
+        if (operation) operations[p.operationIndex] = operation;
+        else {
+          const kept = entry?.contributions.find(
+            ({ provenance: c }) => c.operationIndex === p.operationIndex && sameExactPatchRef(c.patch, ref),
+          )?.operation;
+          if (!kept) return invalid("missing stored mask target");
+          operations[p.operationIndex] = maskComparable(p.operationIndex, kept);
+        }
+      }
+    }
+    return operations;
+  }
+  let owner: PatchRevision = {
+    ...(await unpackPatchContentAsync(m, (d) => reading.store.getChunk(d, reading.terminal.digest))),
+    ref: reading.terminal,
+  };
+  let staleMasks: readonly ExactContributionMask[] = [];
+  let revisions: PatchRevision[] | undefined;
+  const sourceClosure = closureKeys(state.patchBases, [source]);
+  if (!sameExactPatchRef(authoredBase, source)) {
+    const affected = masks(owner).filter((mask) => sameExactPatchRef(mask.source, authoredBase));
+    const original = await targets(reading, authoredBase, affected);
+    const current = { ...original, ref: source, delta: { operations: await authoredTargets(source, affected) } };
+    const own = new Set(owner.delta.operations.flatMap((op) => (op.kind === "add-node" ? [op.node.id] : [])));
+    const mentioned = new Set<NodeId>();
+    for (const op of owner.delta.operations)
+      for (const id of op.kind === "add-metadata-set"
+        ? op.metadataSet.subjects.flatMap((s) => (s.kind === "node" ? [s.id] : []))
+        : op.kind === "add-material" || op.kind === "edit-material"
+          ? op.material.about
+          : [])
+        if (!own.has(id)) mentioned.add(id);
+    const present = new Set<NodeId>();
+    // Joined rows lose the path of a take or mask. Resolve the source alone when
+    // membership depends on that path, using the ready prefix rather than source chunks.
+    const whole = importsWholeClosure(state.patchBases, source);
+    for (const id of mentioned) {
+      const entry = whole ? await readBaseEntity(base, "nodes", id) : undefined;
+      if (!whole || entry?.masks.length) {
+        revisions = await readBaseClosure(base, state);
+        const { graph } = resolveBundleUncached({
+          terminal: source,
+          revisions: revisions.filter((r) => sourceClosure.has(exactPatchRefKey(r.ref))),
+        });
+        present.clear();
+        for (const node of graph.nodes) present.add(node.id);
+        break;
+      }
+      if (entry?.targets.some(({ provenance }) => sourceClosure.has(exactPatchRefKey(provenance.patch))))
+        present.add(id);
+    }
+    const nodes = [...mentioned].map((id) => ({ id }));
+    const changed = rebaseVariantOperations(owner, authoredBase, original, current, nodes, present);
+    staleMasks = changed.staleMasks;
+    owner = { ...owner, delta: { operations: changed.operations } };
+  }
+  if (!sameExactPatchRef(stacked, source)) {
+    const order = new Map(state.patchOrder.map((ref, i) => [exactPatchRefKey(ref), i]));
+    const reached = closureKeys(
+      state.patchBases,
+      lower.filter((ref) => order.has(exactPatchRefKey(ref))),
+    );
+    const below = state.patchOrder.filter(
+      (ref) => reached.has(exactPatchRefKey(ref)) && !sourceClosure.has(exactPatchRefKey(ref)),
+    );
+    if (below.some((ref) => sameExactPatchRef(ref, owner.ref))) return undefined;
+    owner = await stackMasks(owner, below, authoredTargets);
+  }
+  owner = {
+    ...owner,
+    bases: owner.bases.map((ref) => (sameExactPatchRef(ref, authoredBase) ? { ...ref, ...stacked } : ref)),
+  };
+  return { owner, staleMasks, revisions };
+}
+
+/**
+ * Replay a working variant whose base takes part of its source, standing in for that whole root of
+ * the stored set: the set's stored closure, the variant's and the Notebook's own chunks, through the
+ * same take and join resolver an inline reading uses.
+ */
+async function replayNarrowingVariant(
+  terminal: ExactPatchRef,
+  store: SparsePatchStore,
+  state: BaseResolutionState,
+  closure: readonly PatchRevision[],
+  bases: readonly BaseRef[],
+  variant: View,
+  withheld: boolean,
+  rebasedMasks: readonly ExactContributionMask[],
+): Promise<VariantResolution> {
+  const m = await readSparseManifest(store, terminal);
+  const unpack = async (read: View, manifest: PatchManifest) => ({
+    ...(await unpackPatchContentAsync(manifest, (d) => read.store.getChunk(d, read.terminal.digest))),
+    ref: read.terminal,
+  });
+  const edition = await unpack(variant, await manifest(variant));
+  const notebook = withheld ? undefined : { ...(await unpack({ terminal, store, overrides: new Map() }, m)), bases };
+  const demand = withheld ? await sparseTakeDemand(store, terminal, m) : [];
+  const revisions = [...closure, edition];
+  if (notebook) revisions.push(notebook);
+  const { graph, staleMasks } = resolveBundleUncached(
+    { terminal, revisions },
+    undefined,
+    undefined,
+    withheld ? bases : undefined,
+    undefined,
+    demand,
+  );
+  const stale = new Map(
+    [...state.staleMasks, ...rebasedMasks, ...staleMasks].map((mask) => [canonicalJson(mask), mask]),
+  );
+  return { graph, staleMasks: [...stale.values()] };
+}
+
+/** Insert a working variant above a ready prefix, then replay the Notebook. A variant taking
+ * only part of its source replays the stored closure in place of that source. */
+export async function tryWorkingVariantReading(
+  terminal: ExactPatchRef,
+  store: SparsePatchStore,
+  original: VariantPrefixSet,
+  prefix: VariantPrefixReading,
+  layer: VariantLayerRefs,
+  variant: SparsePatchInput,
+  availableBases?: readonly BaseRef[],
+) {
+  try {
+    let reading = view(variant);
+    const m = await manifest(reading);
+    const [authoredBase] = m.bases;
+    const lower = layer.variants.slice(0, -1);
+    const held = original.layers.find((l) => sameExactPatchRef(l.source, layer.source))?.variants ?? [];
+    const top = layer.variants.at(-1);
+    if (
+      !top ||
+      !sameExactPatchRef(top, variant.terminal) ||
+      held.length !== lower.length ||
+      held.some((ref, i) => !lower[i] || !sameExactPatchRef(ref, lower[i])) ||
+      m.bases.length !== 1 ||
+      !authoredBase ||
+      authoredBase.identity !== layer.source.identity ||
+      !variantClaimMatches(m.metadata, authoredBase.identity, layer.sourceVersion)
+    )
+      return;
+    const authored = availableBases ?? (await readSparseManifest(store, terminal)).bases;
+    const state = await readBaseResolutionState(prefix.base);
+    const roots = storedBases(state);
+    let revisions: PatchRevision[] | undefined;
+    const bases = replaceReadingBases(original, roots, authored);
+    const stacked = roots[original.bases.findIndex((b) => sameExactPatchRef(b, layer.source))];
+    // The stored set already represents the whole path this variant imports.
+    if (!stacked || !bases.some((base) => sameExactPatchRef(base, stacked) && base.take === undefined)) return;
+    let staleMasks: readonly ExactContributionMask[] = [];
+    let synthesized: PatchManifest | undefined;
+    if (!sameExactPatchRef(authoredBase, stacked)) {
+      const read = await storedOwner(prefix.base, state, reading, m, authoredBase, layer.source, stacked, lower);
+      if (!read) return;
+      staleMasks = read.staleMasks;
+      revisions = read.revisions;
+      reading = rewrite(reading, read.owner);
+      synthesized = reading.overrides.get(exactPatchRefKey(variant.terminal));
+    }
+    const replaced = replaceBase(bases, stacked, variant.terminal);
+    if (authoredBase.take !== undefined)
+      return await replayNarrowingVariant(
+        terminal,
+        store,
+        state,
+        revisions ?? (await readBaseClosure(prefix.base, state)),
+        replaced,
+        reading,
+        availableBases !== undefined,
+        staleMasks,
+      );
+    const combined = merge(terminal, [reading, { store, overrides: new Map() }]);
+    const overlay = await resolvePrefixReading(
+      terminal,
+      combined.store,
+      prefix,
+      replaced,
+      availableBases !== undefined,
+      variant.terminal,
+      synthesized,
+    );
+    return { ...prefix, overlay: { ...overlay, staleMasks: [...overlay.staleMasks, ...staleMasks] } };
+  } catch (error) {
+    if (!(error instanceof PatchCompileError || error instanceof UnsupportedStandIns)) throw error;
+  }
+}
+
+/**
+ * Read the Notebook through the longest supplied prefix whose overlay with it compiles. prefixes
+ * follow variantPrefixSets' order; the first, the Notebook's own set, is required, and an absent
+ * one is still deriving or refused. Pass availableBases for a withheld reading, as
+ * resolveWithheldNotebookOverlay takes them; the variants stand in for their sources there too.
+ */
+export async function resolveVariantPrefixOverlay(
+  terminal: ExactPatchRef,
+  store: SparsePatchStore,
+  prefixes: readonly (VariantPrefixReading | undefined)[],
+  availableBases?: readonly BaseRef[],
+): Promise<VariantPrefixReading & { overlay: NotebookOverlay }> {
+  const [own, ...longer] = prefixes;
+  if (!own) return invalid("missing the Notebook's own base set");
+  const original = { bases: storedBases(await readBaseResolutionState(own.base)) };
+  for (const prefix of longer.toReversed()) {
+    if (!prefix) continue;
+    const reading = await tryVariantPrefixOverlay(terminal, store, original, prefix, availableBases);
+    if (reading) return reading;
+  }
+  const bases = availableBases ?? (await readSparseManifest(store, terminal)).bases;
+  return { ...own, overlay: await resolvePrefixReading(terminal, store, own, bases, availableBases !== undefined) };
 }
 
 /** Resolve authorized direct bases with their original takes. Withhold the terminal delta

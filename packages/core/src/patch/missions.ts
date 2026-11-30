@@ -1,4 +1,4 @@
-import { canonicalJson } from "../digest.js";
+import { canonicalJson, contentDigest, isContentDigest, type ContentDigest } from "../digest.js";
 import {
   isReifiedMissionOrigin,
   latestMissionRevision,
@@ -126,10 +126,10 @@ function validateSuggestions(missions: readonly ReifiedMission[], graph: Pick<Re
 /** Read only published definitions. A private pointer on a malformed release offers nothing. */
 export function readReifiedMissions(
   content: Pick<PatchContent, "metadata">,
-  graph: Pick<ResolvedGraph, "nodes">,
+  graph?: Pick<ResolvedGraph, "nodes">,
 ): readonly ReifiedMission[] {
   const missions = reifiedMissionDefinitions(content.metadata);
-  validateSuggestions(missions, graph);
+  if (graph) validateSuggestions(missions, graph);
   return missions;
 }
 
@@ -148,6 +148,42 @@ export function reifiedMissionDefinitions(metadata: PatchMetadata): readonly Rei
   return value;
 }
 
+export function authoredMissionSuggestions(content: Pick<PatchContent, "metadata">): readonly ReifiedMission[] {
+  return reifiedMissionDefinitions(content.metadata);
+}
+
+// Derived metadata retains a fingerprint for comparison, while the immutable manifest owns
+// the actual bytes. Keep the encoded value verbatim on reconstruction (including its spelling).
+const detached = "derived:mission-suggestions";
+export function detachMissionSuggestions(metadata: PatchMetadata): PatchMetadata {
+  const encoded = metadata.properties[MISSION_SUGGESTIONS_PROPERTY];
+  if (typeof encoded !== "string") return metadata;
+  try {
+    const value: unknown = JSON.parse(encoded);
+    if (!Array.isArray(value) || !value.some((mission) => object(mission) && Object.hasOwn(mission, "origin")))
+      return metadata;
+  } catch {
+    return metadata;
+  }
+  return {
+    ...metadata,
+    properties: { ...metadata.properties, [MISSION_SUGGESTIONS_PROPERTY]: { [detached]: contentDigest(encoded) } },
+  };
+}
+
+export function detachedMissionSuggestions(metadata: PatchMetadata): ContentDigest | undefined {
+  const value: unknown = metadata.properties[MISSION_SUGGESTIONS_PROPERTY];
+  return object(value) && isContentDigest(value[detached]) ? value[detached] : undefined;
+}
+
+export function restoreMissionSuggestions(metadata: PatchMetadata, authored: PatchMetadata): PatchMetadata {
+  const digest = detachedMissionSuggestions(metadata);
+  const encoded = authored.properties[MISSION_SUGGESTIONS_PROPERTY];
+  if (digest === undefined || typeof encoded !== "string" || contentDigest(encoded) !== digest)
+    throw new PatchCompileError("invalid-bundle", "Missing exact Mission suggestions metadata");
+  return { ...metadata, properties: { ...metadata.properties, [MISSION_SUGGESTIONS_PROPERTY]: encoded } };
+}
+
 export function withReifiedMissions(metadata: PatchMetadata, missions: readonly ReifiedMission[]): PatchMetadata {
   const stripped = withoutPatchMissionPointers(metadata);
   return {
@@ -158,7 +194,7 @@ export function withReifiedMissions(metadata: PatchMetadata, missions: readonly 
 
 /** Read published suggestions in the same Node vocabulary as the graph. */
 export function relocateMissionSuggestions(metadata: PatchMetadata, node: (id: NodeId) => NodeId): PatchMetadata {
-  if (!(MISSION_SUGGESTIONS_PROPERTY in metadata.properties)) return metadata;
+  if (!(MISSION_SUGGESTIONS_PROPERTY in metadata.properties) || detachedMissionSuggestions(metadata)) return metadata;
   return withReifiedMissions(
     metadata,
     reifiedMissionDefinitions(metadata).map((mission) => relocateMissionNodes(mission, node)),

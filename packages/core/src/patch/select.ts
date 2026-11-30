@@ -167,12 +167,16 @@ function isPatchId(value: unknown): value is `patch-${string}` {
   return typeof value === "string" && /^patch-[0-9a-z-]+$/.test(value);
 }
 
-function combine(left: Fragment, right: Fragment, operation: "union" | "intersection" | "difference"): Fragment {
-  const ids = <T>(leftIds: Set<T>, rightIds: Set<T>): Set<T> => {
-    if (operation === "union") return new Set([...leftIds, ...rightIds]);
-    if (operation === "intersection") return new Set([...leftIds].filter((id) => rightIds.has(id)));
-    return new Set([...leftIds].filter((id) => !rightIds.has(id)));
-  };
+type SetOperation = "union" | "intersection" | "difference";
+
+export function combineIds<T>(left: Set<T>, right: Set<T>, operation: SetOperation): Set<T> {
+  if (operation === "union") for (const id of right) left.add(id);
+  else for (const id of left) if (right.has(id) === (operation === "difference")) left.delete(id);
+  return left;
+}
+
+function combine(left: Fragment, right: Fragment, operation: SetOperation): Fragment {
+  const ids = <T>(a: Set<T>, b: Set<T>) => combineIds(new Set(a), b, operation);
   return {
     tags: ids(left.tags, right.tags),
     nodes: ids(left.nodes, right.nodes),
@@ -223,6 +227,19 @@ function tagFragment(graph: ResolvedGraph, name: string, tags?: TagIndex): Fragm
   for (const id of tag.nodes)
     if (!graph.nodes.some((node) => node.id === id))
       throw new PatchCompileError("dangling-tag", `tag '${name}' targets missing node '${id}'`);
+  const fragment = tagMembersFragment(graph, name, tag);
+  for (const metadata of graph.metadataSets)
+    if (metadata.subjects.some((subject) => subjectInFragment(graph, subject, fragment)))
+      fragment.metadataSets.add(metadata.id);
+  return fragment;
+}
+
+/** Expand resolved tag members, including the attachment subjects of its MetadataSets. */
+export function tagMembersFragment(
+  graph: ResolvedGraph,
+  name: string,
+  tag: Pick<ResolvedGraph["tags"][number], "nodes" | "edges" | "metadataSets">,
+): Fragment {
   const nodes = new Set(tag.nodes);
   const edges = new Set(tag.edges);
   const metadataSets = new Set(tag.metadataSets);
@@ -242,8 +259,6 @@ function tagFragment(graph: ResolvedGraph, name: string, tags?: TagIndex): Fragm
       throw new PatchCompileError("dangling-tag", `tag '${name}' targets missing metadata set '${id}'`);
     includeSubjects(graph, metadata.subjects, fragment);
   }
-  for (const metadata of graph.metadataSets)
-    if (metadata.subjects.some((subject) => subjectInFragment(graph, subject, fragment))) metadataSets.add(metadata.id);
   return fragment;
 }
 
@@ -302,6 +317,23 @@ function provenanceFragment(graph: ResolvedGraph, ref: ExactPatchRef): Fragment 
   for (const metadata of graph.metadataSets)
     if (metadata.subjects.some((subject) => subjectInFragment(graph, subject, fragment))) metadataSets.add(metadata.id);
   return fragment;
+}
+
+export function maskSensitiveQuery(query: BaseQuery): boolean {
+  if ("cone" in query || "dependents" in query) return true;
+  const children =
+    "union" in query
+      ? query.union
+      : "intersection" in query
+        ? query.intersection
+        : "difference" in query
+          ? query.difference
+          : [];
+  return children.some(maskSensitiveQuery);
+}
+
+export function evaluateBaseQuery(graph: ResolvedGraph, query: BaseQuery) {
+  return evaluate(graph, query);
 }
 
 function evaluate(graph: ResolvedGraph, query: GraphQuery | BaseQuery, tags?: TagIndex, traversal = graph): Fragment {

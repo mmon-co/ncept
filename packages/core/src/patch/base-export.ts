@@ -1,4 +1,5 @@
 import { canonicalJson } from "../digest.js";
+import { metadataSubjectKey } from "./metadata.js";
 import { materialKey, type PatchRevision, type SemanticOperation, type ResolvedGraph } from "./model.js";
 
 // A diamond joins contributions at their original operation index. Narrowable lists
@@ -11,14 +12,16 @@ function union<T>(source: readonly T[], left: readonly T[], right: readonly T[])
 function join(source: SemanticOperation, a: SemanticOperation, b: SemanticOperation): SemanticOperation {
   if (a === b || b === source) return b;
   if (a === source) return a;
-  if (source.kind === "add-metadata-set" && a.kind === source.kind && b.kind === source.kind)
+  if (source.kind === "add-metadata-set" && a.kind === source.kind && b.kind === source.kind) {
+    const kept = new Set([...a.metadataSet.subjects, ...b.metadataSet.subjects].map(metadataSubjectKey));
     return {
       ...source,
       metadataSet: {
         ...source.metadataSet,
-        subjects: union(source.metadataSet.subjects, a.metadataSet.subjects, b.metadataSet.subjects),
+        subjects: source.metadataSet.subjects.filter((subject) => kept.has(metadataSubjectKey(subject))),
       },
     };
+  }
   if (
     (source.kind === "add-material" || source.kind === "edit-material") &&
     a.kind === source.kind &&

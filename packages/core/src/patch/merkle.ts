@@ -1,5 +1,13 @@
-import { canonicalJson, contentDigest, isContentDigest, sha256Hex, type ContentDigest as Digest } from "../digest.js";
-import { canonicalDelta } from "./material.js";
+import {
+  attachmentDigest,
+  canonicalJson,
+  contentDigest,
+  isContentDigest,
+  measureCanonicalJson,
+  sha256Hex,
+  type ContentDigest as Digest,
+} from "../digest.js";
+import { canonicalDelta, materialBodyError } from "./material.js";
 import { materialKey, type PatchContent, type SemanticOperation as Op, type NodeId, type EdgeId } from "./model.js";
 import { hasShortIdSuffix } from "../resource-url.js";
 import { validateBaseTake } from "./select.js";
@@ -61,7 +69,9 @@ export interface PatchManifest extends Pick<PatchContent, "bases" | "metadata"> 
 const encoder = new TextEncoder();
 const bytes = (value: unknown) => encoder.encode(canonicalJson(value)).length;
 export const manifestBytes = (manifest: PatchManifest) => bytes(manifest);
-export const chunkBytes = (chunk: PatchChunk) => bytes(chunk);
+// The writer charges the same canonical bytes the packer already hashed. Cache only packed chunks.
+const packedChunkBytes = new WeakMap<PatchChunk, number>();
+export const chunkBytes = (chunk: PatchChunk) => packedChunkBytes.get(chunk) ?? bytes(chunk);
 export const manifestDigest = (manifest: PatchManifest) => contentDigest(manifest);
 export const chunkDigest = (chunk: PatchChunk) => contentDigest(chunk);
 export const patchDirectoryKeyHash = (key: string) => sha256Hex(canonicalJson(key));
@@ -79,12 +89,12 @@ function append<K, V>(map: Map<K, V[]>, key: K, value: V) {
 }
 
 // The canonical array adds just its elements and the intervening commas to its empty envelope.
-function* pages<T>(items: readonly T[], envelope: PatchChunk): Generator<T[]> {
+function* pages<T>(items: readonly T[], envelope: PatchChunk, measure: (item: T) => number = bytes): Generator<T[]> {
   const empty = chunkBytes(envelope);
   let page: T[] = [],
     used = empty;
   for (const item of items) {
-    const size = bytes(item);
+    const size = measure(item);
     if (empty + size > MAX_PATCH_CHUNK_BYTES) throw new Error("oversized Patch chunk entry");
     if (used + size + Number(page.length > 0) > MAX_PATCH_CHUNK_BYTES) {
       yield page;
@@ -135,15 +145,17 @@ function directory(index: Map<string, Digest[]>, put: Put): Directory {
     });
 }
 
-function packedEntry(index: number, operation: Op, put: Put): PackedOperationEntry {
+const operationsEnvelope = { kind: "operations", operations: [] } as const;
+const operationsOverhead = chunkBytes(operationsEnvelope);
+function packedEntry(index: number, operation: Op, put: Put, measure: (entry: object) => number): PackedOperationEntry {
   const entry = { index, operation };
-  if (chunkBytes({ kind: "operations", operations: [entry] }) <= MAX_PATCH_CHUNK_BYTES) return entry;
+  if (operationsOverhead + measure(entry) <= MAX_PATCH_CHUNK_BYTES) return entry;
   const fragments = fragmentValue(operation, put);
   const ref =
     operation.kind === "add-metadata-set"
       ? { index, kind: operation.kind, fragments, keyHash: patchDirectoryKeyHash(operation.metadataSet.id) }
       : { index, kind: operation.kind, fragments };
-  return chunkBytes({ kind: "operations", operations: [ref] }) <= MAX_PATCH_CHUNK_BYTES
+  return operationsOverhead + measure(ref) <= MAX_PATCH_CHUNK_BYTES
     ? ref
     : { ...ref, fragments: digestTree(fragments, put) };
 }
@@ -175,13 +187,15 @@ export function materialHeader(index: number, op: Op): MaterialHeader | undefine
     ...(dependsOn && { dependsOn }),
   };
 }
-function packProjection(ops: readonly Op[], put: Put) {
+const headerEnvelope = { kind: "material-headers", entries: [] } as const;
+const headerOverhead = chunkBytes(headerEnvelope);
+function packProjection(ops: readonly Op[], put: Put, measure: (entry: object) => number) {
   const entries: HeaderEntry[] = [];
   for (const [i, op] of ops.entries()) {
     const header = materialHeader(i, op);
     if (header)
       entries.push(
-        chunkBytes({ kind: "material-headers", entries: [header] }) <= MAX_PATCH_CHUNK_BYTES
+        headerOverhead + measure(header) <= MAX_PATCH_CHUNK_BYTES
           ? header
           : { fragments: digestTree(fragmentValue(header, put), put) },
       );
@@ -189,9 +203,7 @@ function packProjection(ops: readonly Op[], put: Put) {
   if (!entries.length) return {};
   return {
     materialProjection: digestTree(
-      [...pages(entries, { kind: "material-headers", entries: [] })].map((entries) =>
-        put({ kind: "material-headers", entries }),
-      ),
+      [...pages(entries, headerEnvelope, measure)].map((entries) => put({ kind: "material-headers", entries })),
       put,
     ),
   };
@@ -215,8 +227,11 @@ export function packPatchContent(content: PatchContent): PackedPatch {
 function pack(content: PatchContent): PackedPatch {
   for (const base of content.bases) if ("take" in base) validateBaseTake(base.take);
   const chunks = new Map<Digest, PatchChunk>();
+  const { encode, measure } = measureCanonicalJson();
   const put: Put = (chunk) => {
-    const d = chunkDigest(chunk);
+    const encoded = encoder.encode(encode(chunk));
+    const d = attachmentDigest(encoded);
+    packedChunkBytes.set(chunk, encoded.length);
     chunks.set(d, chunk);
     return d;
   };
@@ -239,7 +254,7 @@ function pack(content: PatchContent): PackedPatch {
   for (const [index, op] of ops.entries()) {
     if (op.kind === "add-material" && hasShortIdSuffix(op.material.id))
       throw new Error(`Material identity uses a reserved URL suffix: ${op.material.id}`);
-    const entry = packedEntry(index, op, put);
+    const entry = packedEntry(index, op, put, measure);
     let signature: string, publish: (digest: Digest) => void;
     if (op.kind === "add-metadata-set") {
       const subjects = sorted(new Map(op.metadataSet.subjects.map((s) => [canonicalJson(s), s]))).map(([, s]) => s);
@@ -253,6 +268,8 @@ function pack(content: PatchContent): PackedPatch {
         }
       };
     } else if (op.kind === "add-material" || op.kind === "edit-material") {
+      const error = materialBodyError(op.material);
+      if (error) throw error;
       const nodes = [...new Set(op.material.about)].sort();
       signature = canonicalJson(["material", nodes]);
       publish = (d) => {
@@ -273,9 +290,8 @@ function pack(content: PatchContent): PackedPatch {
     }
     group.entries.push(entry);
   }
-  const envelope = { kind: "operations", operations: [] } as const;
   for (const { entries, publish } of groups.values())
-    for (const operations of pages(entries, envelope)) {
+    for (const operations of pages(entries, operationsEnvelope, measure)) {
       const d = put({ kind: "operations", operations });
       publish(d);
       for (const { index } of operations) {
@@ -285,18 +301,20 @@ function pack(content: PatchContent): PackedPatch {
         else if (op.kind === "remove-material") append(matDir, materialKey(op), d);
       }
     }
-  const spill = bytes(structure) > 128 * 1024;
+  const spill = encoder.encode(encode(structure)).length > 128 * 1024;
   return {
     chunks,
     manifest: {
       version: 1,
-      ...packProjection(ops, put),
+      ...packProjection(ops, put, measure),
       bases: content.bases,
       metadata: content.metadata,
       operationCount: content.delta.operations.length,
       structure: spill ? [] : structure,
       structureChunks: spill
-        ? [...pages(structure, envelope)].map((operations) => put({ kind: "operations", operations }))
+        ? [...pages(structure, operationsEnvelope, measure)].map((operations) =>
+            put({ kind: "operations", operations }),
+          )
         : [],
       nodeMetadataChunks: nodeMeta.entries(),
       edgeMetadataChunks: edgeMeta.entries(),

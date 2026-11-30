@@ -2,6 +2,8 @@ import {
   provenanceOf,
   lastMetadataContribution,
   metadataSetsForEntity,
+  metadataSubjectKey,
+  type NotebookGraphView,
   NODE_ELABORATE_PROPERTY,
   nodeCascadedProperty,
   route,
@@ -28,8 +30,11 @@ export { REVIEW_PROPERTY, validateReviewSchedule, type ReviewSchedule } from "./
 
 export const CHECKED_IN_PROPERTY = "pedagogy:checked-in";
 
+type PathMetadata = Parameters<typeof nodeCascadedProperty>[0];
+type TeachingGraph = PathMetadata & Pick<ResolvedGraph, "nodes" | "edges">;
+
 /** Default-theory authoring metadata, not Core graph vocabulary. */
-export function pathProperty(graph: ResolvedGraph, node: NodeId, key: string): unknown {
+export function pathProperty(graph: PathMetadata, node: NodeId, key: string): unknown {
   return lastMetadataContribution(
     graph,
     metadataSetsForEntity(graph, { kind: "node", id: node }).flatMap((set) => {
@@ -78,17 +83,22 @@ export function nodeAllowsReview(graph: ResolvedGraph, node: NodeId): boolean {
 }
 
 /** Default-theory hint: an absolute integer, higher first, inherited from tags. */
-export function nodePriority(graph: ResolvedGraph, node: NodeId): number {
+export function nodePriority(graph: PathMetadata, node: NodeId): number {
   const value = nodeCascadedProperty(graph, node, "pedagogy:priority");
   return typeof value === "number" && Number.isSafeInteger(value) ? value : 0;
 }
+
+export const pathMilestone = (graph: PathMetadata, node: NodeId): boolean =>
+  pathProperty(graph, node, "pedagogy:milestone") === true;
+
+export const isLessonTag = (name: string): boolean => unscopedCopyTagName(name).startsWith(LESSON_TAG_PREFIX);
 
 /** A topological schedule with atomic lesson groups wherever their external blockers allow it.
  * If contraction would create a cycle, emit a ready prefix and leave the rest for after the
  * outside blocker. Overlapping tags remain separate lessons; coverage is claimed by section,
  * not by lesson, so a Node may be taught in more than one group.
  */
-export function teachingPath(graph: ResolvedGraph, targets: readonly NodeId[]): MissionPath {
+export function teachingPath(graph: TeachingGraph, targets: readonly NodeId[]): MissionPath {
   const stable: NodeId[] = [];
   const cones = new Map<NodeId, readonly NodeId[]>();
   const cone = (id: NodeId) => {
@@ -112,7 +122,7 @@ export function teachingPath(graph: ResolvedGraph, targets: readonly NodeId[]): 
   const prerequisites = new Map<NodeId, NodeId[]>(stable.map((id) => [id, []]));
   for (const edge of graph.edges) prerequisites.get(edge.to)?.push(edge.from);
   const targetSet = new Set(targets);
-  const milestones = stable.filter((id) => targetSet.has(id) || pathProperty(graph, id, "pedagogy:milestone") === true);
+  const milestones = stable.filter((id) => targetSet.has(id) || pathMilestone(graph, id));
   const pendingMilestones = new Set(milestones);
   const orderedMilestones: NodeId[] = [];
   while (pendingMilestones.size) {
@@ -132,7 +142,9 @@ export function teachingPath(graph: ResolvedGraph, targets: readonly NodeId[]): 
     orderedMilestones.push(next);
   }
   const milestoneSet = new Set(milestones);
-  const groups = graph.tags.filter((tag) => unscopedCopyTagName(tag.name).startsWith(LESSON_TAG_PREFIX));
+  const groups = graph.tags
+    .filter((tag) => isLessonTag(tag.name))
+    .sort(({ name: a }, { name: b }) => a.localeCompare(b) || (a < b ? -1 : Number(a > b)));
   const warnings = new Map<string, MissionPath["warnings"][number]>();
   const warn = (name: string, nodes: readonly NodeId[]) => {
     warnings.set(name, {
@@ -219,6 +231,63 @@ export function teachingPath(graph: ResolvedGraph, targets: readonly NodeId[]): 
     }
   }
   return { sections, warnings: [...warnings.values()] };
+}
+
+/** Numbered Lessons depend on the prerequisite cone and its authored milestones,
+ * priorities and Lesson groups. Progress changes the future, not these sections. */
+export async function readTeachingSections(
+  view: NotebookGraphView,
+  targets: readonly NodeId[],
+): Promise<MissionPath["sections"]> {
+  const reached = new Set(targets);
+  const nodes: ResolvedGraph["nodes"][number][] = [];
+  const edges: ResolvedGraph["edges"][number][] = [];
+  for (const id of reached) {
+    const node = await view.entity("nodes", id);
+    if (!node) continue;
+    nodes.push(node.value);
+    for (const edge of await view.prerequisites(id)) {
+      edges.push(edge);
+      reached.add(edge.from);
+    }
+  }
+
+  const members = new Map<string, NodeId[]>();
+  const subjects = new Set<string>();
+  for (const { id } of nodes) {
+    subjects.add(metadataSubjectKey({ kind: "node", id }));
+    for (const name of await view.tagsOfNode(id)) {
+      subjects.add(metadataSubjectKey({ kind: "tag", name }));
+      const group = members.get(name);
+      if (group) group.push(id);
+      else members.set(name, [id]);
+    }
+  }
+  const ids = new Set<string>();
+  for (const key of subjects) for (const id of await view.candidates("setsBySubject", key)) ids.add(id);
+  const metadataSets: ResolvedGraph["metadataSets"][number][] = [];
+  const metadataProperties: ResolvedGraph["provenance"]["metadataProperties"][number][] = [];
+  for (const id of ids) {
+    const entry = await view.entity("metadataSets", id);
+    if (!entry) continue;
+    metadataSets.push(entry.value);
+    if (entry.propertyChains) metadataProperties.push([entry.value.id, entry.propertyChains]);
+  }
+  const graph: TeachingGraph = {
+    nodes,
+    edges,
+    patchOrder: await view.patchOrder(),
+    metadataSets: metadataSets.sort((a, b) => a.id.localeCompare(b.id)),
+    tags: [...members].map(([name, nodes]) => ({
+      name,
+      nodes,
+      authority: "patch",
+      edges: [],
+      metadataSets: [],
+    })),
+    provenance: { metadataProperties },
+  };
+  return teachingPath(graph, targets).sections;
 }
 
 /** The syllabus stays addressable as progress changes; only the future is upcoming. */

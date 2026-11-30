@@ -101,9 +101,13 @@ export function isGuidanceEntries(value: unknown): value is readonly GuidanceEnt
   );
 }
 
+type NodeMetadata = Pick<ResolvedGraph, "tags" | "metadataSets" | "patchOrder"> & {
+  provenance: Pick<ResolvedGraph["provenance"], "metadataProperties">;
+};
+
 /** Shared tag-to-Node cascade: Node settings follow tags, then exact Patch and operation order. */
 export function nodeMetadataCascade<T>(
-  graph: ResolvedGraph,
+  graph: NodeMetadata,
   node: NodeId,
   key: string,
   values: (value: unknown) => readonly T[],
@@ -142,7 +146,7 @@ export function nodeMetadataCascade<T>(
 }
 
 /** Nearest scalar setting wins; overlapping tags use the same order as guidance. */
-export function nodeCascadedProperty(graph: ResolvedGraph, node: NodeId, key: string): unknown {
+export function nodeCascadedProperty(graph: NodeMetadata, node: NodeId, key: string): unknown {
   return nodeMetadataCascade(graph, node, key, (value) => (value === undefined ? [] : [value])).at(-1)?.value;
 }
 

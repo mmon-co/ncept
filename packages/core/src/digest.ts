@@ -14,11 +14,17 @@ export function attachmentDigest(bytes: Uint8Array): ContentDigest {
   return `sha256:${bytesToHex(sha256(bytes))}`;
 }
 
-function canonicalValue(value: unknown): string {
+type Measured = { json: string; bytes: number };
+
+function canonicalValue(value: unknown, memo?: WeakMap<object, Measured>): string {
   if (value === null || typeof value === "boolean" || typeof value === "string") return JSON.stringify(value);
   if (typeof value === "number") {
     if (!Number.isFinite(value)) throw new TypeError("canonical content cannot contain non-finite numbers");
     return JSON.stringify(value);
+  }
+  if (memo && typeof value === "object") {
+    const encoded = memo.get(value);
+    if (encoded !== undefined) return encoded.json;
   }
   // Plain loops and concatenation: a large Patch's content is canonicalized inside Convex
   // transactions with a one-second budget, where the entries/map/join chain cost about twice as much.
@@ -26,7 +32,7 @@ function canonicalValue(value: unknown): string {
     let json = "[";
     for (let index = 0; index < value.length; index++) {
       if (index > 0) json += ",";
-      json += canonicalValue(value[index]);
+      json += canonicalValue(value[index], memo);
     }
     return json + "]";
   }
@@ -38,7 +44,7 @@ function canonicalValue(value: unknown): string {
     let json = "{";
     for (const key of Object.keys(value).sort()) {
       if (json.length > 1) json += ",";
-      json += JSON.stringify(key) + ":" + canonicalValue(Reflect.get(value, key));
+      json += JSON.stringify(key) + ":" + canonicalValue(Reflect.get(value, key), memo);
     }
     return json + "}";
   }
@@ -47,6 +53,23 @@ function canonicalValue(value: unknown): string {
 
 export function canonicalJson(value: unknown): string {
   return canonicalValue(value);
+}
+
+/** Reuse measured immutable entries when encoding their containing pages. */
+export function measureCanonicalJson() {
+  const memo = new WeakMap<object, Measured>();
+  const encoder = new TextEncoder();
+  return {
+    encode: (value: unknown) => canonicalValue(value, memo),
+    measure: (value: object) => {
+      let measured = memo.get(value);
+      if (!measured) {
+        const json = canonicalValue(value, memo);
+        memo.set(value, (measured = { json, bytes: encoder.encode(json).length }));
+      }
+      return measured.bytes;
+    },
+  };
 }
 
 export function contentDigest(value: unknown): ContentDigest {

@@ -23,9 +23,18 @@ import {
   resolveAvailablePatchGraph,
   resolveVariantBundle,
   resolveVariantStack,
+  deriveVariantPrefix,
+  readOverlaidGraph,
+  resolveVariantPrefixOverlay,
+  tryWorkingVariantReading,
+  variantPrefixSets,
   NO_NODE_ALIASES,
   sparseNotebookSelection,
   sparseStoreFromPacked,
+  deriveBaseResolution,
+  readBaseRootExport,
+  exactPatchRefKey,
+  type EdgeId,
   type PatchId,
   type SparsePatchStore,
   type ContentDigest,
@@ -680,4 +689,646 @@ for (const remove of [false, true])
     expect(await resolveAvailableSparsePatchGraph(notebook.ref, store, [source], layers)).toEqual(
       resolveAvailablePatchGraph(notebook, [sourceBundle], denseLayers),
     );
+
+    // Stored prefix sets: derived with whole authority, read with only the Notebook's own chunks.
+    const exact = rev(
+      "patch-exact",
+      [{ ...current.ref, take }],
+      [{ kind: "add-metadata-set", metadataSet: { id: "metadata-exact", subjects: [], properties: { note: "x" } } }],
+      fixture.variant.metadata.properties,
+    );
+    // A translation of the other base, so the Notebook can break a middle layer but not a later one.
+    const otherZh = rev(
+      "patch-other-zh",
+      [other.ref],
+      [{ kind: "add-metadata-set", metadataSet: { id: "metadata-other-zh", subjects: [], properties: { note: "y" } } }],
+      { "patch:variant-of": "patch-other@^1.4.0", "patch:locale": "zh-CN" },
+    );
+    // Its own Material compiles over the source but conflicts with the note first and second add,
+    // in the projection, so per-layer skip drops the layer and keeps the next one.
+    const conflicting = rev(
+      notebook.ref.identity,
+      [...notebook.bases],
+      [
+        {
+          kind: "add-material",
+          material: {
+            playground: "document",
+            id: "variant-note",
+            type: "note",
+            about: ["node-a"],
+            content: { kind: "blob", hash: contentDigest("x"), mediaType: "text/plain" },
+            meta: {},
+          },
+        },
+      ],
+    );
+    const whole = sparseStoreFromPacked([...packed, ...[exact, otherZh, conflicting].map(packPatchContent)]);
+    const set = { bases: notebook.bases };
+    type Layers = [PatchRevision, PatchRevision[]][];
+    const on = (variants: PatchRevision[]): Layers => [[current, variants]];
+    async function prefixReading(
+      terminal: PatchRevision,
+      variants: Layers,
+      { ready = Infinity, available }: { ready?: number; available?: BaseRef[] } = {},
+    ) {
+      const layers = variants.map(([source, vs]) => ({
+        source: source.ref,
+        variants: vs.map((v) => v.ref),
+        sourceVersion: "1.6.0",
+      }));
+      const prefixes = await Promise.all(
+        variantPrefixSets(available ? { bases: available } : set, layers).map(async (prefix, i) => {
+          if (i > ready) return undefined;
+          const stored = await deriveVariantPrefix(prefix, whole);
+          const pages = new Map(stored.pages);
+          return { base: { summary: stored.summary, page: async (index: string) => pages.get(index) } };
+        }),
+      );
+      const own: SparsePatchStore = {
+        getManifest: (d) => whole.getManifest(d),
+        getChunk: (d, owner) => (owner === terminal.ref.digest ? whole.getChunk(d, owner) : Promise.resolve(undefined)),
+      };
+      const { base, overlay } = await resolveVariantPrefixOverlay(terminal.ref, own, prefixes, available);
+      return readOverlaidGraph(base, overlay);
+    }
+    const inline = (variants: Layers) =>
+      variants.map(([source, vs]) => ({
+        source: { terminal: source.ref, store: whole },
+        variants: vs.map((v) => ({ terminal: v.ref, store: whole })),
+        sourceVersion: "1.6.0",
+      }));
+    const withVariants = async (terminal: PatchRevision, variants: Layers) =>
+      (await resolveSparsePatchWithVariants(terminal.ref, whole, inline(variants))).graph;
+    const [sourceBase] = notebook.bases;
+    if (!sourceBase) throw new Error("missing source base");
+    for (const terminal of [notebook, conflicting])
+      for (const variants of [[first, second], [second], [exact], [first, exact], [exact, first]]) {
+        expect(await prefixReading(terminal, on(variants))).toEqual(await withVariants(terminal, on(variants)));
+        expect(await prefixReading(terminal, on(variants), { available: [sourceBase] })).toEqual(
+          await resolveAvailableSparsePatchGraph(
+            terminal.ref,
+            whole,
+            [{ terminal: current.ref, store: whole }],
+            inline(on(variants)),
+          ),
+        );
+      }
+    expect(await prefixReading(notebook, on([first, second]), { ready: 1 })).toEqual(
+      await withVariants(notebook, on([first])),
+    );
+    const twoLayers: Layers = [
+      [current, [first]],
+      [other, [otherZh]],
+    ];
+    expect(await prefixReading(notebook, twoLayers)).toEqual(await withVariants(notebook, twoLayers));
+    // The middle-layer case: per-layer skip keeps the later layer, the prefix reading stops before the broken one.
+    const brokenMiddle = await prefixReading(conflicting, twoLayers);
+    expect(brokenMiddle).toEqual(await withVariants(conflicting, remove ? twoLayers : []));
+    if (!remove) expect(brokenMiddle).not.toEqual(await withVariants(conflicting, twoLayers));
   });
+
+test("a pending whole-source working variant and Notebook replay over a ready prefix in both readings", async () => {
+  const source = rev("patch-source", [], [node("node-source"), marker("node-source")]);
+  const other = rev("patch-other", [], [node("node-other")]);
+  const otherVariant = rev("patch-other-zh", [other.ref], [node("node-other-zh")], {
+    "patch:variant-of": "patch-other@^1.0.0",
+  });
+  const variant = rev(
+    "patch-source-zh",
+    [source.ref],
+    [
+      {
+        kind: "mask-contribution",
+        mask: { source: source.ref, operationIndex: 1, entity: { kind: "metadata-set", id: "metadata-node-source" } },
+      },
+      {
+        kind: "add-metadata-set",
+        metadataSet: {
+          id: "metadata-node-source",
+          subjects: [{ kind: "node", id: "node-source" }],
+          properties: { note: "translated" },
+        },
+      },
+      node("node-variant"),
+    ],
+    { "patch:variant-of": "patch-source@^1.0.0", "patch:machine-translation": true },
+  );
+  const withheld = rev("patch-withheld", [], [node("node-withheld")]);
+  const notebook = rev("patch-notebook", [source.ref, other.ref, withheld.ref], [node("node-own")]);
+  const whole = sparseStoreFromPacked([source, other, withheld, variant, otherVariant, notebook].map(packPatchContent));
+  const onlyOwn: SparsePatchStore = {
+    ...whole,
+    getChunk(d, owner) {
+      if (owner !== notebook.ref.digest && owner !== variant.ref.digest) throw new Error("read a stored source chunk");
+      return whole.getChunk(d, owner);
+    },
+  };
+  const layers = [
+    { source: other.ref, variants: [otherVariant.ref], sourceVersion: "1.0.0" },
+    { source: source.ref, variants: [variant.ref], sourceVersion: "1.0.0" },
+  ];
+  const input = (terminal: PatchRevision["ref"]) => ({ terminal, store: whole });
+  const inline = layers.map((l) => ({ ...l, source: input(l.source), variants: l.variants.map(input) }));
+  for (const available of [undefined, [source.ref, other.ref]]) {
+    const [_, lower, target] = variantPrefixSets({ bases: available ?? notebook.bases }, layers);
+    if (!lower || !target || !layers[1]) throw new Error("missing working prefix");
+    const stored = await deriveVariantPrefix(lower, whole);
+    const pages = new Map(stored.pages);
+    const base = { summary: stored.summary, page: async (index: string) => pages.get(index) };
+    const replay = await tryWorkingVariantReading(
+      notebook.ref,
+      onlyOwn,
+      lower,
+      { base },
+      layers[1],
+      {
+        terminal: variant.ref,
+        store: onlyOwn,
+      },
+      available,
+    );
+    if (!replay || !("overlay" in replay)) throw new Error("working variant did not replay as an overlay");
+    const expected = available
+      ? await resolveAvailableSparsePatchGraph(notebook.ref, whole, available.map(input), inline)
+      : (await resolveSparsePatchWithVariants(notebook.ref, whole, inline)).graph;
+    expect(await readOverlaidGraph(base, replay.overlay)).toEqual(expected);
+  }
+});
+
+test("a working variant over a source that narrows a shared ancestor replays the source's stored export", async () => {
+  // P exports only node-x of X; Y imports X whole. The stored rows merge both paths; P's stored
+  // export keeps W's discovery tag from widening to node-y.
+  const x = rev("patch-x", [], [node("node-x"), node("node-y")]);
+  const p = rev("patch-p", [{ ...x.ref, take: { kind: "only", nodes: ["node-x"] } }], [node("node-p")]);
+  const y = rev("patch-y", [x.ref], [node("node-yy")]);
+  const other = rev("patch-other", [], [node("node-other")]);
+  const otherVariant = rev("patch-other-zh", [other.ref], [node("node-other-zh")], {
+    "patch:variant-of": "patch-other@^1.0.0",
+  });
+  const w = rev("patch-p-zh", [p.ref], [node("node-v")], {
+    "patch:variant-of": "patch-p@^1.0.0",
+    "patch:machine-translation": true,
+  });
+  const withheld = rev("patch-withheld", [], [node("node-withheld")]);
+  const notebook = rev("patch-notebook", [p.ref, y.ref, other.ref, withheld.ref], [node("node-own")]);
+  const whole = sparseStoreFromPacked([x, p, y, other, otherVariant, w, withheld, notebook].map(packPatchContent));
+  const onlyOwn: SparsePatchStore = {
+    ...whole,
+    getChunk(d, owner) {
+      if (owner !== notebook.ref.digest && owner !== w.ref.digest) throw new Error("read a stored source chunk");
+      return whole.getChunk(d, owner);
+    },
+  };
+  const layers = [
+    { source: other.ref, variants: [otherVariant.ref], sourceVersion: "1.0.0" },
+    { source: p.ref, variants: [w.ref], sourceVersion: "1.0.0" },
+  ];
+  const input = (terminal: PatchRevision["ref"]) => ({ terminal, store: whole });
+  const inline = layers.map((l) => ({ ...l, source: input(l.source), variants: l.variants.map(input) }));
+  const expected = (await resolveSparsePatchWithVariants(notebook.ref, whole, inline)).graph;
+  expect(expected.tags.find((t) => t.name === "patch:patch-p-zh:machine-translation")?.nodes).toEqual([
+    "node-p",
+    "node-v",
+    "node-x",
+  ]);
+  for (const available of [undefined, [p.ref, y.ref, other.ref]]) {
+    const [_, lower, target] = variantPrefixSets({ bases: available ?? notebook.bases }, layers);
+    if (!lower || !target || !layers[1]) throw new Error("missing working prefix");
+    const stored = await deriveVariantPrefix(lower, whole);
+    const pages = new Map(stored.pages);
+    const base = { summary: stored.summary, page: async (index: string) => pages.get(index) };
+    const replay = await tryWorkingVariantReading(
+      notebook.ref,
+      onlyOwn,
+      lower,
+      { base },
+      layers[1],
+      { terminal: w.ref, store: onlyOwn },
+      available,
+    );
+    if (!replay || !("overlay" in replay)) throw new Error("working variant did not replay as an overlay");
+    expect(await readOverlaidGraph(base, replay.overlay)).toEqual(
+      available ? await resolveAvailableSparsePatchGraph(notebook.ref, whole, available.map(input), inline) : expected,
+    );
+  }
+});
+
+test("a pending narrowing working variant replays in place of its source over a ready prefix", async () => {
+  const edge = (id: EdgeId, from: NodeId, to: NodeId): Op => ({ kind: "add-edge", edge: { id, from, to } });
+  const variantOf = (id: string) => ({ "patch:variant-of": id + "@^1.0.0", "patch:machine-translation": true });
+  const only = (r: PatchRevision, take: Extract<BaseRef["take"], { kind: "only" }>): BaseRef => ({ ...r.ref, take });
+  /** Both readings of a Notebook over roots, with source's whole root replaced by variant. */
+  async function replay(
+    revisions: PatchRevision[],
+    roots: PatchRevision[],
+    source: PatchRevision,
+    variant: PatchRevision,
+  ) {
+    const withheld = rev("patch-withheld", [], [node("node-withheld")]);
+    const notebook = rev("patch-notebook", [...roots.map((r) => r.ref), withheld.ref], [node("node-own")]);
+    const whole = sparseStoreFromPacked([...revisions, variant, withheld, notebook].map(packPatchContent));
+    const onlyOwn: SparsePatchStore = {
+      ...whole,
+      getChunk(d, owner) {
+        if (owner !== notebook.ref.digest && owner !== variant.ref.digest)
+          throw new Error("read a stored source chunk");
+        return whole.getChunk(d, owner);
+      },
+    };
+    const layer = { source: source.ref, variants: [variant.ref], sourceVersion: "1.0.0" };
+    const input = (terminal: PatchRevision["ref"]) => ({ terminal, store: whole });
+    const inline = [{ ...layer, source: input(source.ref), variants: [input(variant.ref)] }];
+    const graphs = [];
+    for (const available of [undefined, roots.map((r) => r.ref)]) {
+      const [lower, target] = variantPrefixSets({ bases: available ?? notebook.bases }, [layer]);
+      if (!lower || !target) throw new Error("missing working prefix");
+      const stored = await deriveVariantPrefix(lower, whole);
+      const pages = new Map(stored.pages);
+      const base = { summary: stored.summary, page: async (index: string) => pages.get(index) };
+      const reading = await tryWorkingVariantReading(
+        notebook.ref,
+        onlyOwn,
+        lower,
+        { base },
+        layer,
+        { terminal: variant.ref, store: onlyOwn },
+        available,
+      );
+      if (!reading || !("graph" in reading)) throw new Error("narrowing working variant did not replay");
+      const expected = available
+        ? await resolveAvailableSparsePatchGraph(notebook.ref, whole, available.map(input), inline)
+        : (await resolveSparsePatchWithVariants(notebook.ref, whole, inline)).graph;
+      expect(reading.graph).toEqual(expected);
+      graphs.push(expected);
+    }
+    return graphs;
+  }
+  const ids = (graph: { nodes: readonly { id: string }[] }) => graph.nodes.map((n) => n.id);
+
+  // The source's Nodes a, b, new; the variant takes only a.
+  const s = rev("patch-s", [], [node("node-a"), node("node-b"), node("node-new"), marker("node-b")]);
+  const v = rev("patch-s-zh", [only(s, { kind: "only", nodes: ["node-a"] })], [node("node-v")], variantOf("patch-s"));
+  for (const graph of await replay([s], [s], s, v)) expect(ids(graph)).not.toContain("node-b");
+
+  // P and Y share X's MetadataSet; the variant's take drops subject b and keeps Y's c.
+  const subjects = (nodes: NodeId[]): Op => ({
+    kind: "add-metadata-set",
+    metadataSet: { id: "metadata-m", properties: {}, subjects: nodes.map((id) => ({ kind: "node", id })) },
+  });
+  const x = rev(
+    "patch-x",
+    [],
+    [node("node-a"), node("node-b"), node("node-c"), subjects(["node-a", "node-b", "node-c"])],
+  );
+  const p = rev(
+    "patch-p",
+    [only(x, { kind: "only", nodes: ["node-a", "node-b"], metadataSets: ["metadata-m"] })],
+    [node("node-p")],
+  );
+  const y = rev("patch-y", [only(x, { kind: "only", nodes: ["node-c"], metadataSets: ["metadata-m"] })], []);
+  const w = rev(
+    "patch-p-zh",
+    [only(p, { kind: "only", nodes: ["node-a"], metadataSets: ["metadata-m"] })],
+    [node("node-v")],
+    variantOf("patch-p"),
+  );
+  for (const graph of await replay([x, p, y], [p, y], p, w)) {
+    expect(ids(graph)).toContain("node-c");
+    expect(graph.metadataSets.find((m) => m.id === "metadata-m")?.subjects).toHaveLength(2);
+  }
+
+  // Swapping which sibling masks each prerequisite edge flips what the variant's needed take keeps.
+  const e = rev(
+    "patch-e",
+    [],
+    [
+      node("node-a"),
+      node("node-b"),
+      node("node-c"),
+      edge("edge-ba", "node-b", "node-a"),
+      edge("edge-ca", "node-c", "node-a"),
+    ],
+  );
+  const mask = (operationIndex: number): Op => ({
+    kind: "mask-contribution",
+    mask: { source: e.ref, operationIndex, entity: { kind: "edge", id: operationIndex === 3 ? "edge-ba" : "edge-ca" } },
+  });
+  const kept = [];
+  for (const [left, right] of [
+    [3, 4],
+    [4, 3],
+  ] as const) {
+    const q = rev("patch-q", [e.ref], [mask(left)]);
+    const r = rev("patch-r", [e.ref], [mask(right)]);
+    const qv = rev(
+      "patch-q-zh",
+      [{ ...q.ref, take: { kind: "needed", include: { cone: { targets: ["node-a"] } } } }],
+      [node("node-v")],
+      variantOf("patch-q"),
+    );
+    const [graph] = await replay([e, q, r], [q, r], q, qv);
+    kept.push(graph?.tags.find((t) => t.name === "patch:patch-q-zh:machine-translation")?.nodes);
+  }
+  expect(kept[0]).not.toEqual(kept[1]);
+
+  // X adds a Material, P edits it; narrowing P drops the edit and shows X's original body.
+  const body = (type: string): Op => ({
+    kind: "add-material",
+    material: {
+      playground: "notes",
+      id: "M",
+      type,
+      about: ["node-a"],
+      content: { kind: "blob", hash: contentDigest(type), mediaType: "text/plain" },
+      meta: {},
+    },
+  });
+  const mx = rev("patch-x", [], [node("node-a"), body("original")]);
+  const edited = body("edited");
+  if (edited.kind !== "add-material") throw new Error("expected a Material");
+  const mp = rev("patch-p", [mx.ref], [{ kind: "edit-material", material: edited.material }]);
+  const mw = rev(
+    "patch-p-zh",
+    [only(mp, { kind: "only", nodes: ["node-a"], materials: [] })],
+    [node("node-v")],
+    variantOf("patch-p"),
+  );
+  for (const graph of await replay([mx, mp], [mx, mp], mp, mw)) expect(graph.materials[0]?.type).toBe("original");
+
+  // An intermediate revision's needed take selects a,b or a,c by a prerequisite edge P later drops.
+  const material = body("real body");
+  const discovered = [];
+  for (const from of ["node-b", "node-c"] as const) {
+    const dx = rev(
+      "patch-x",
+      [],
+      [node("node-a"), node("node-b"), node("node-c"), edge("edge-prereq", from, "node-a"), material],
+    );
+    const z = rev(
+      "patch-z",
+      [{ ...dx.ref, take: { kind: "needed", include: { cone: { targets: ["node-a"] } } } }],
+      [],
+      {
+        "patch:machine-translation": true,
+      },
+    );
+    const dp = rev(
+      "patch-p",
+      [
+        only(z, { kind: "only", nodes: ["node-a"], materials: [{ playground: "notes", id: "M" }] }),
+        only(dx, { kind: "only", nodes: ["node-a", "node-b", "node-c"], edges: [] }),
+      ],
+      [],
+    );
+    const dw = rev(
+      "patch-w",
+      [{ ...dp.ref, take: { kind: "needed", include: { tag: "patch:patch-z:machine-translation" } } }],
+      [node("node-v")],
+      { "patch:variant-of": "patch-p@^1.0.0" },
+    );
+    const [graph] = await replay([dx, z, dp], [dp], dp, dw);
+    discovered.push(graph && ids(graph));
+  }
+  expect(discovered[0]).not.toEqual(discovered[1]);
+});
+
+test("a stored base resolution reads back every root's path export, values and mask authors included", async () => {
+  const at = (r: PatchRevision, ops: [number, Op][]) => [exactPatchRefKey(r.ref), ops] as const;
+  const whole = (...revisions: PatchRevision[]) =>
+    revisions.map((r) =>
+      at(
+        r,
+        r.delta.operations.map((op, i): [number, Op] => [i, op]),
+      ),
+    );
+  const subjects = (ids: NodeId[]): Op => ({
+    kind: "add-metadata-set",
+    metadataSet: { id: "metadata-m", properties: {}, subjects: ids.map((id) => ({ kind: "node", id })) },
+  });
+  const mask = (source: PatchRevision, operationIndex: number, id: EdgeId): Op => ({
+    kind: "mask-contribution",
+    mask: { source: source.ref, operationIndex, entity: { kind: "edge", id } },
+  });
+  const edge = (id: EdgeId, from: NodeId, to: NodeId): Op => ({ kind: "add-edge", edge: { id, from, to } });
+  // P narrows metadata-m to [a, b]; Y keeps Node c, so the joined rows keep subject c.
+  const x = rev(
+    "patch-x",
+    [],
+    [node("node-a"), node("node-b"), node("node-c"), subjects(["node-a", "node-b", "node-c"])],
+  );
+  const only = (nodes: NodeId[]): BaseRef => ({
+    ...x.ref,
+    take: { kind: "only", nodes, metadataSets: ["metadata-m"] },
+  });
+  const p = rev("patch-p", [only(["node-a", "node-b"])], [node("node-p")]);
+  const y = rev("patch-y", [only(["node-c"])], []);
+  const free = rev("patch-free", [], [node("node-free")]);
+  // Swapping which sibling masks which edge leaves the stored edge rows identical.
+  const e = rev(
+    "patch-e",
+    [],
+    [
+      node("node-a"),
+      node("node-b"),
+      node("node-c"),
+      edge("edge-ab", "node-a", "node-b"),
+      edge("edge-ac", "node-a", "node-c"),
+    ],
+  );
+  const siblings = (left: number, right: number) => [
+    rev("patch-q", [e.ref], [mask(e, left, left === 3 ? "edge-ab" : "edge-ac")]),
+    rev("patch-r", [e.ref], [mask(e, right, right === 3 ? "edge-ab" : "edge-ac")]),
+  ];
+  type Expected = [PatchRevision, ReturnType<typeof whole>][];
+  const cases: [PatchRevision[], Expected][] = [
+    [
+      [x, p, y, free],
+      [
+        [
+          p,
+          [
+            at(x, [
+              [0, node("node-a")],
+              [1, node("node-b")],
+              [3, subjects(["node-a", "node-b"])],
+            ]),
+            ...whole(p),
+          ],
+        ],
+        [
+          y,
+          [
+            at(x, [
+              [2, node("node-c")],
+              [3, subjects(["node-c"])],
+            ]),
+            ...whole(y),
+          ],
+        ],
+        [free, whole(free)],
+      ],
+    ],
+    ...[siblings(3, 4), siblings(4, 3)].map((roots): [PatchRevision[], Expected] => [
+      [e, ...roots],
+      roots.map((root) => [root, whole(e, root)]),
+    ]),
+  ];
+  for (const [revisions, roots] of cases) {
+    const store = sparseStoreFromPacked(revisions.map(packPatchContent));
+    const stored = await deriveBaseResolution({ bases: roots.map(([root]) => root.ref) }, store);
+    // The read goes only through the stored pages: no manifest or chunk of any source.
+    const pages = new Map(stored.pages);
+    const reader = { summary: stored.summary, page: async (index: string) => pages.get(index) };
+    for (const [root, expected] of roots)
+      expect(await readBaseRootExport(reader, root.ref)).toEqual(Object.fromEntries(expected));
+  }
+});
+
+for (const remove of [false, true])
+  test(`rebased and stacked working variants replay over the stored prefix below them${remove ? " after Node removal" : ""}`, async () => {
+    // W is written against the older source: its Beta label mask goes stale, its Alpha label and
+    // lesson masks rebase. L1's take keeps them; L0's take drops both rebased targets from the stored
+    // rows' contributions, so W no longer compiles over it and the reading stays at L0's prefix.
+    // L3's take drops only the stale Beta target, which T (W without its Beta-node notes) still
+    // compiles over: stored targets carry the authored value the staleness comparison needs.
+    const { base, current, variant: w } = variantLayerFixture(remove);
+    const claim = w.metadata.properties;
+    const alpha = current.delta.operations.findIndex(
+      (op) => op.kind === "add-metadata-set" && op.metadataSet.id === "metadata-a",
+    );
+    const maskAlpha: Op = {
+      kind: "mask-contribution",
+      mask: {
+        source: current.ref,
+        operationIndex: alpha,
+        entity: { kind: "metadata-set", id: "metadata-a" },
+        property: "display:label",
+      },
+    };
+    const label = (text: string): Op => ({
+      kind: "add-metadata-set",
+      metadataSet: {
+        id: "metadata-a",
+        subjects: [{ kind: "node", id: "node-a" }],
+        properties: { "display:label": text },
+      },
+    });
+    const narrowed = (id: PatchId, nodes: NodeId[]) =>
+      rev(id, [{ ...current.ref, take: { kind: "only", nodes } }], [marker(nodes[0] ?? "node-a")], claim);
+    const l0 = narrowed("patch-l0", ["node-new"]);
+    const l1 = narrowed("patch-l1", remove ? ["node-a"] : ["node-a", "node-b"]);
+    const l3 = narrowed("patch-l3", ["node-a"]);
+    const t = rev("patch-t", [...w.bases], w.delta.operations.slice(0, 6), claim);
+    const l2 = rev("patch-l2", [current.ref], [maskAlpha, label("阿")], claim);
+    const exact = rev("patch-exact", [current.ref], [maskAlpha, label("甲乙")], claim);
+    // Narrowing must replay the synthesized owner too, including its mask on L2's Alpha label.
+    const narrow = rev(
+      "patch-narrow",
+      [{ ...base.ref, take: { kind: "only", nodes: ["node-a"], metadataSets: ["metadata-a"] } }],
+      [{ ...maskAlpha, mask: { ...maskAlpha.mask, source: base.ref, operationIndex: 2 } }, label("甲")],
+      claim,
+    );
+    const other = rev("patch-other", [], [node("node-other")]);
+    const withheld = rev("patch-withheld", [], [node("node-withheld")]);
+    const notebook = rev("patch-notebook", [current.ref, other.ref, withheld.ref], [node("node-own")]);
+    const all = [base, current, w, t, l0, l1, l3, l2, exact, narrow, other, withheld, notebook];
+    const whole = sparseStoreFromPacked(all.map(packPatchContent));
+    const input = (terminal: PatchRevision["ref"]) => ({ terminal, store: whole });
+    const cases: [PatchRevision, PatchRevision[]][] = [
+      [w, []],
+      [w, [l2]],
+      [w, [l1]],
+      [w, [l1, l2]],
+      [w, [l0]],
+      [t, [l3]],
+      [exact, [l2]],
+      [exact, [l1]],
+      [narrow, []],
+      [narrow, [l2]],
+    ];
+    for (const [top, lowerVariants] of cases) {
+      // Only the Notebook, the working variant and the old base's mask targets are read.
+      const readable = new Set([notebook, top, base].map((r) => r.ref.digest));
+      const onlyOwn: SparsePatchStore = {
+        ...whole,
+        getChunk(d, owner) {
+          if (!owner || !readable.has(owner)) throw new Error("read a stored source or lower variant chunk");
+          return whole.getChunk(d, owner);
+        },
+      };
+      const layers = [
+        { source: current.ref, variants: [...lowerVariants, top].map((v) => v.ref), sourceVersion: "1.6.0" },
+      ];
+      const inline = layers.map((l) => ({ ...l, source: input(l.source), variants: l.variants.map(input) }));
+      for (const available of [undefined, [current.ref, other.ref]]) {
+        const sets = variantPrefixSets({ bases: available ?? notebook.bases }, layers);
+        const lower = sets.at(-2);
+        if (!lower || !layers[0]) throw new Error("missing working prefix");
+        const stored = await deriveVariantPrefix(lower, whole);
+        const pages = new Map(stored.pages);
+        const reader = { summary: stored.summary, page: async (index: string) => pages.get(index) };
+        const replay = await tryWorkingVariantReading(
+          notebook.ref,
+          onlyOwn,
+          lower,
+          { base: reader },
+          layers[0],
+          { terminal: top.ref, store: onlyOwn },
+          available,
+        );
+        const expected = available
+          ? await resolveAvailableSparsePatchGraph(notebook.ref, whole, available.map(input), inline)
+          : (await resolveSparsePatchWithVariants(notebook.ref, whole, inline)).graph;
+        expect(!!replay).toBe(top !== w || lowerVariants[0] !== l0);
+        if (replay) {
+          expect(expected.patchOrder).toContainEqual(top.ref);
+          expect("graph" in replay ? replay.graph : await readOverlaidGraph(reader, replay.overlay)).toEqual(expected);
+          continue;
+        }
+        // The fallback: the longest ready prefix, the one below the working variant.
+        const ready = await Promise.all(
+          sets.map(async (set, i) => {
+            if (i === sets.length - 1) return undefined;
+            const s = await deriveVariantPrefix(set, whole);
+            const p = new Map(s.pages);
+            return { base: { summary: s.summary, page: async (index: string) => p.get(index) } };
+          }),
+        );
+        const fallback = await resolveVariantPrefixOverlay(notebook.ref, onlyOwn, ready, available);
+        expect(expected.patchOrder).not.toContainEqual(top.ref);
+        expect(await readOverlaidGraph(fallback.base, fallback.overlay)).toEqual(expected);
+      }
+    }
+  });
+test("a mask naming an unread metadata operation as another entity reports it as a different entity", async () => {
+  const metadataB: Op = {
+    kind: "add-metadata-set",
+    metadataSet: { id: "metadata-b", properties: {}, subjects: [{ kind: "node", id: "node-a" }] },
+  };
+  // [operations, index of metadata-node-a, index of metadata-b]: metadata before and after the Node.
+  for (const [ops, staleIndex, validIndex] of [
+    [[marker("node-a"), metadataB, node("node-a")], 0, 1],
+    [[node("node-a"), marker("node-a"), metadataB], 1, 2],
+  ] as const) {
+    const base = rev("patch-base", [], [...ops]);
+    const stale: Op = {
+      kind: "mask-contribution",
+      mask: { source: base.ref, operationIndex: staleIndex, entity: { kind: "node", id: "node-a" } },
+    };
+    const valid: Op = {
+      kind: "mask-contribution",
+      mask: { source: base.ref, operationIndex: validIndex, entity: { kind: "metadata-set", id: "metadata-b" } },
+    };
+    for (const masks of [[stale], [stale, valid]]) {
+      const top = rev("patch-top", [base.ref], masks);
+      const revisions = [base, top];
+      const expected = await Promise.resolve()
+        .then(() => resolvePatchBundle({ terminal: top.ref, revisions }))
+        .then(() => "", String);
+      expect(expected).toContain("the source operation contributes to a different entity");
+      const store = sparseStoreFromPacked(revisions.map(packPatchContent));
+      expect(await resolveSparsePatch(top.ref, store).then(() => "", String)).toBe(expected);
+    }
+  }
+});

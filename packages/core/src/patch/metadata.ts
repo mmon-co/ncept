@@ -12,7 +12,6 @@ import {
   GUIDANCE_PROPERTIES,
   PEDAGOGY_OPENING_PROPERTY,
   PEDAGOGY_FIRST_MESSAGE_PROPERTY,
-  nodeCascadedProperty,
 } from "./guidance.js";
 import {
   exactPatchRefKey,
@@ -194,7 +193,7 @@ export function validateMetadataProperties(properties: Readonly<Record<string, M
       );
 }
 
-function validateOpeningProperties(properties: Readonly<Record<string, MetadataValue>>): void {
+export function validateOpeningProperties(properties: Readonly<Record<string, MetadataValue>>): void {
   for (const property of [PEDAGOGY_OPENING_PROPERTY, PEDAGOGY_FIRST_MESSAGE_PROPERTY])
     if (property in properties && (typeof properties[property] !== "string" || !properties[property].trim()))
       throw new PatchCompileError(
@@ -205,26 +204,53 @@ function validateOpeningProperties(properties: Readonly<Record<string, MetadataV
     throw new PatchCompileError("invalid-metadata-value", "Choose either first-turn guidance or a first message");
 }
 
+export const openingForms = (set: MetadataSet) =>
+  Number(PEDAGOGY_OPENING_PROPERTY in set.properties) + 2 * Number(PEDAGOGY_FIRST_MESSAGE_PROPERTY in set.properties);
+
+export type OpeningTarget =
+  | ["set", MetadataSet["id"]]
+  | ["subject", string]
+  | ["node", ResolvedGraph["nodes"][number]["id"]];
+
+export function openingConflict(target: "subject" | "node", id: string) {
+  return new PatchCompileError(
+    "invalid-metadata-value",
+    target === "subject"
+      ? "Choose either first-turn guidance or a first message"
+      : "Node '" + id + "' carries both opening forms",
+  );
+}
+
 /** Validate the effective targets when minting a revision, including tag-to-Node cascades. */
-export function validateAuthoredOpenings(graph: ResolvedGraph): void {
-  const targets = new Map<string, Record<string, MetadataValue>>();
+export function validateAuthoredOpenings(
+  graph: ResolvedGraph,
+  violation: (target: OpeningTarget, error: PatchCompileError) => void = (_, error) => {
+    throw error;
+  },
+): void {
+  const subjects = new Map<string, number>();
   for (const set of graph.metadataSets) {
-    validateOpeningProperties(set.properties);
+    const forms = openingForms(set);
+    if (!forms) continue;
+    try {
+      validateOpeningProperties(set.properties);
+    } catch (error) {
+      if (!(error instanceof PatchCompileError)) throw error;
+      violation(["set", set.id], error);
+    }
     for (const subject of set.subjects) {
       const key = metadataSubjectKey(subject);
-      const properties = targets.get(key) ?? {};
-      for (const property of [PEDAGOGY_OPENING_PROPERTY, PEDAGOGY_FIRST_MESSAGE_PROPERTY])
-        if (set.properties[property] !== undefined) properties[property] = set.properties[property];
-      targets.set(key, properties);
-      validateOpeningProperties(properties);
+      const previous = subjects.get(key) ?? 0;
+      subjects.set(key, previous | forms);
+      if (previous !== 3 && (previous | forms) === 3) violation(["subject", key], openingConflict("subject", key));
     }
   }
-  for (const { id } of graph.nodes)
-    if (
-      nodeCascadedProperty(graph, id, PEDAGOGY_OPENING_PROPERTY) !== undefined &&
-      nodeCascadedProperty(graph, id, PEDAGOGY_FIRST_MESSAGE_PROPERTY) !== undefined
-    )
-      throw new PatchCompileError("invalid-metadata-value", `Node '${id}' carries both opening forms`);
+  // Opening validity depends on the presence of each scalar, irrespective of which
+  // contribution wins its cascade. A tag contributes to every Node it contains.
+  for (const { id } of graph.nodes) {
+    const forms = metadataSetsForEntity(graph, { kind: "node", id }).reduce((bits, set) => bits | openingForms(set), 0);
+    if (forms === 3) violation(["node", id], openingConflict("node", id));
+  }
 }
 
 /**

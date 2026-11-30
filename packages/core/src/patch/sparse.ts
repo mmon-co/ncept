@@ -17,6 +17,7 @@ import {
   contributionKey,
   exactPatchRefKey,
   materialKey,
+  sameExactPatchRef,
   type SemanticOperation as Op,
   type PatchContent,
   type ExactPatchRef,
@@ -31,7 +32,7 @@ import {
 } from "./model.js";
 import { sameMetadataSubjects, validateMetadataProperties } from "./metadata.js";
 import type { PatchSelection } from "./node-aliases.js";
-import { orderRevisions, resolveBundleUncached, type VariantResolution } from "./resolve.js";
+import { orderRevisions, resolveBundleUncached, type VariantResolution, type ResolutionInspection } from "./resolve.js";
 
 export interface SparsePatchStore {
   getManifest(d: Digest): Promise<PatchManifest | undefined>;
@@ -107,6 +108,36 @@ function groups(m: PatchManifest) {
 function meta(id: MetadataSetId, subjects: readonly MetadataSubject[]): Op {
   return { kind: "add-metadata-set", metadataSet: { id, subjects, properties: {} } };
 }
+// What a take sees of its owner: the projected operations plus every attachment subject.
+function references(m: PatchManifest, ops: Iterable<Op>): Op[] {
+  const refs = [...ops];
+  const subjects = [...groups(m).values()].flat();
+  for (const idx of [m.nodeMaterialChunks, m.sharedMaterialIndex.nodes])
+    for (const [id] of idx) subjects.push({ kind: "node", id });
+  refs.push(meta("metadata-demand", subjects));
+  return refs;
+}
+/** The demand a revision's takes narrow by in sparse replay, from its structure and Material headers. */
+export function sparseTakeDemand(store: SparsePatchStore, ref: ExactPatchRef, m: PatchManifest) {
+  return takeDemand(
+    packedPatchReader((d) => store.getChunk(d, ref.digest)),
+    m,
+    true,
+  );
+}
+async function takeDemand(reader: Reader, m: PatchManifest, includeMaterials: boolean): Promise<Op[]> {
+  const structure = await readSparseStructure(reader, m, includeMaterials);
+  return references(m, [
+    ...structure.values(),
+    ...(includeMaterials ? (await reader.projection(m)).map(projectedMaterial) : []),
+  ]);
+}
+/** An operation as Material masks compare it: sparse reads leave undecoded bodies projected. */
+export function maskComparable(index: number, op: Op): Op {
+  if ((op.kind === "add-material" || op.kind === "edit-material") && op.material.type === "projection") return op;
+  const header = materialHeader(index, op);
+  return header ? projectedMaterial(header) : op;
+}
 export function projectedMaterial(h: MaterialHeader): Op {
   const { kind, playground, id, about, dependsOn } = h;
   if (kind === "remove-material") return { kind, playground, id };
@@ -162,6 +193,87 @@ export async function resolveSparsePatch(
   return resolveSparsePatchView(terminal, store, options);
 }
 
+/** Replay all selected contributions against wholly available sources, retaining repairable refusals. */
+export function inspectSparseBase(
+  terminal: ExactPatchRef,
+  store: SparsePatchStore,
+  selection: SparseResolutionOptions["selection"],
+  inspectContributions: ResolutionInspection,
+  overrides?: ReadonlyMap<string, PatchManifest>,
+) {
+  return readResolution(terminal, store, { selection, inspectContributions }, overrides);
+}
+
+/** Directory hashes broadcast by ordinary sparse planning, up to and including its last pass.
+ * Whole-source inspection eagerly decodes sets omitted by takes, so its IDs are not this demand. */
+export async function sparseLookupDemand(
+  terminal: ExactPatchRef,
+  store: SparsePatchStore,
+  selection: SparseResolutionOptions["selection"],
+  overrides?: ReadonlyMap<string, PatchManifest>,
+) {
+  const demand = new Set<string>();
+  try {
+    await resolve(terminal, store, { selection }, overrides, false, demand);
+  } catch (e) {
+    // A semantic refusal ends the broadcast; the inspected resolution owns its diagnostic.
+    if (!(e instanceof PatchCompileError) || e.code === "invalid-bundle") throw e;
+  }
+  return demand;
+}
+
+/** A prepared export is a wire-friendly Export: exact refs and authored indexes survive serialization. */
+export interface PreparedBasePath {
+  readonly owner: ExactPatchRef;
+  readonly baseIndex: number;
+  /** Includes reached revisions with no selected operations. */
+  readonly revisions: readonly {
+    readonly ref: ExactPatchRef;
+    readonly operations: readonly {
+      readonly index: number;
+      readonly operation: Op;
+      /** The authored value, when the path has narrowed any of its lists. */
+      readonly original?: Op;
+      /** An authored target needed to validate a mask, absent from the selected export. */
+      readonly targetOnly?: true;
+    }[];
+  }[];
+}
+
+/** Whole revisions replay just the stored rows the sparse side touches. */
+export interface SparseStandIns {
+  /** Present when preparation accounted for the new order and all sparse-to-whole edges. */
+  readonly paths?: readonly PreparedBasePath[];
+  /** A whole root, now reached through its exact working variant instead of the Notebook. */
+  readonly working?: ExactPatchRef;
+  readonly discoveryOwns?: (name: string, source: ContributionProvenance) => boolean | undefined;
+  /** Whole revisions in stored order, with their authored bases; their operations come from fill. */
+  readonly revisions: ReadonlyMap<string, PatchRevision>;
+  /** Stored metadataSetIndex lookup hashes in [lower, upper) that whole-side planning broadcasts. */
+  demand(lower: string, upper: string): Promise<readonly string[]>;
+  /** Each whole revision's operations (indexed as authored) on the stored rows the sparse side's
+   * current projection touches, and the masks the base set applied to those rows. */
+  fill(
+    sparse: readonly PatchRevision[],
+  ): Promise<{ operations: ReadonlyMap<string, Op[]>; masks: ExactContributionMask[] }>;
+}
+export async function resolveSparseOverStandIns(
+  terminal: ExactPatchRef,
+  store: SparsePatchStore,
+  options: Pick<SparseResolutionOptions, "selection" | "roots" | "rootDemand">,
+  standIns: SparseStandIns,
+  overrides?: ReadonlyMap<string, PatchManifest>,
+) {
+  try {
+    return await resolve(terminal, store, options, overrides, false, undefined, standIns);
+  } catch (error) {
+    if (error instanceof PatchCompileError || error instanceof UnsupportedStandIns) throw error;
+    throw new PatchCompileError("invalid-bundle", String(error));
+  }
+}
+/** Partial bases whose replay the stored rows cannot stand in for; not a refusal of the Notebook. */
+export class UnsupportedStandIns extends Error {}
+
 /** Resolve an in-memory variant reading. Overrides never enter the wire store. */
 export async function resolveSparsePatchView(
   terminal: ExactPatchRef,
@@ -170,6 +282,15 @@ export async function resolveSparsePatchView(
   overrides?: ReadonlyMap<string, PatchManifest>,
   project: boolean | CaptureProjection = false,
 ): Promise<SparseResolution> {
+  return readResolution(terminal, store, options, overrides, project);
+}
+async function readResolution(
+  terminal: ExactPatchRef,
+  store: SparsePatchStore,
+  options: SparseResolutionOptions & { inspectContributions?: ResolutionInspection },
+  overrides?: ReadonlyMap<string, PatchManifest>,
+  project: boolean | CaptureProjection = false,
+) {
   try {
     return await resolve(terminal, store, options, overrides, project);
   } catch (error) {
@@ -216,9 +337,11 @@ export async function readSparseStructure(reader: Reader, m: PatchManifest, incl
 async function resolve(
   terminal: ExactPatchRef,
   store: SparsePatchStore,
-  options: SparseResolutionOptions,
+  options: SparseResolutionOptions & { inspectContributions?: ResolutionInspection },
   overrides: ReadonlyMap<string, PatchManifest> | undefined,
   project: boolean | CaptureProjection,
+  lookupDemand?: Set<string>,
+  standIns?: SparseStandIns,
 ): Promise<SparseResolution> {
   const manifests = new Map<Digest, PatchManifest>();
   const readers = new Map<Digest, Reader>();
@@ -239,7 +362,7 @@ async function resolve(
   const revisions = new Map<string, Revision>();
   const see = async (ref: ExactPatchRef) => {
     const key = exactPatchRefKey(ref);
-    if (revisions.has(key)) return;
+    if (revisions.has(key) || standIns?.revisions.has(key)) return;
     let m = overrides?.get(key) ?? manifests.get(ref.digest);
     if (!m) {
       m = await readSparseManifest(store, ref);
@@ -267,16 +390,42 @@ async function resolve(
   const ordered = orderRevisions(
     {
       terminal,
-      revisions: Array.from(revisions.values(), (r) => ({
-        ref: r.ref,
-        metadata: r.m.metadata,
-        bases: r.m.bases,
-        delta: { operations: [] },
-      })),
+      revisions: [
+        ...Array.from(revisions.values(), (r) => ({
+          ref: r.ref,
+          metadata: r.m.metadata,
+          bases: r.m.bases,
+          delta: { operations: [] },
+        })),
+        ...(standIns?.revisions.values() ?? []),
+      ],
     },
     roots,
     options.selection,
   );
+  // The stored rows hold each whole revision's contributions as the set's own order and takes
+  // left them. Preparation accounts for reordered rows and selects each foreign path separately.
+  const sel = (b: BaseRef) => exactPatchRefKey(options.selection?.get(b.identity) ?? b);
+  const preparedPaths = new Map(standIns?.paths?.map((path) => [pathKey(path.owner, path.baseIndex), path]));
+  function pathKey(owner: ExactPatchRef, index: number) {
+    return exactPatchRefKey(owner) + ":" + index;
+  }
+  if (standIns) {
+    const order = ordered.revisions.map((r) => exactPatchRefKey(r.ref)).filter((k) => standIns.revisions.has(k));
+    if (!standIns.paths && order.join() !== [...standIns.revisions.keys()].join())
+      throw new UnsupportedStandIns("partial Notebook bases reorder the stored base set's revisions");
+    for (const r of revisions.values()) {
+      if (sameExactPatchRef(r.ref, terminal)) continue;
+      for (const [index, b] of r.m.bases.entries())
+        if (
+          standIns.revisions.has(sel(b)) &&
+          (b.take !== undefined ||
+            (standIns.paths && !(standIns.working && sameExactPatchRef(r.ref, standIns.working)))) &&
+          !preparedPaths.has(pathKey(r.ref, index))
+        )
+          throw new UnsupportedStandIns("missing prepared export from a partial Notebook base to a stored revision");
+    }
+  }
   if (options.includeMaterials !== false)
     for (const r of revisions.values())
       for (const h of await r.reader.projection(r.m)) {
@@ -379,6 +528,10 @@ async function resolve(
     if (result.size !== wanted.size) invalid("missing Material contribution");
     return result;
   }
+  // The shared derivation is built from wholly available bases. Later Notebook masks may name
+  // even a property in an authored operation omitted by a take.
+  if (options.inspectContributions)
+    for (const r of revisions.values()) for (const d of r.groups.keys()) await loadMeta(r, d);
   const masks = new Map<Revision, Set<number>>();
   for (const r of revisions.values())
     for (const op of r.structure.values()) {
@@ -402,26 +555,11 @@ async function resolve(
       }
     }
   for (const [r, indices] of masks) await loadMaterials(r, indices);
-  function references(m: PatchManifest, ops: Iterable<Op>): Op[] {
-    const refs = [...ops];
-    const subjects = [...groups(m).values()].flat();
-    for (const idx of [m.nodeMaterialChunks, m.sharedMaterialIndex.nodes])
-      for (const [id] of idx) subjects.push({ kind: "node", id });
-    refs.push(meta("metadata-demand", subjects));
-    return refs;
-  }
   const rd = options.rootDemand;
   if (rd && "structure" in rd && !isPatchManifest(rd)) invalid("invalid root demand manifest");
   const rootDemand =
     rd && "structure" in rd
-      ? references(rd, [
-          ...(
-            await readSparseStructure(readerFor(manifestDigest(rd)), rd, options.includeMaterials !== false)
-          ).values(),
-          ...(options.includeMaterials === false
-            ? []
-            : (await readerFor(manifestDigest(rd)).projection(rd)).map(projectedMaterial)),
-        ])
+      ? await takeDemand(readerFor(manifestDigest(rd)), rd, options.includeMaterials !== false)
       : (rd ?? []);
   for (const op of rootDemand) mention(op);
   // Restrict key lookups down every adoption path. A needed take that consults a tag
@@ -448,7 +586,11 @@ async function resolve(
   for (const root of roots) propagate(exactPatchRefKey(root), root, null, referencesSets(rootDemand));
   for (const { ref, bases } of ordered.revisions.toReversed()) {
     const key = exactPatchRefKey(ref),
-      r = revisions.get(key) ?? invalid("missing revision");
+      r = revisions.get(key);
+    if (!r) {
+      if (standIns?.revisions.has(key)) continue;
+      invalid("missing revision");
+    }
     const usesSets =
       Boolean(r.m.tagMetadataChunks.length || r.m.sharedMetadataIndex.tags.length) ||
       referencesSets(r.structure.values());
@@ -462,7 +604,13 @@ async function resolve(
   const identified = new Map<Revision, Set<Digest>>();
   const hashes = new Set<string>(),
     plainNames = new Map<string, MetadataSetId>(),
-    indexed = new Set<string>();
+    indexed = lookupDemand ?? new Set<string>();
+  // Whole-side planning looks up its own set identities in every partial directory it reaches.
+  if (standIns)
+    for (const r of revisions.values())
+      for (const [bucket] of r.m.metadataSetIndex)
+        for (const hash of await standIns.demand(bucket.toString(16), bucket === 15 ? "g" : (bucket + 1).toString(16)))
+          hashes.add(hash);
   // Reuse dense path narrowing on projected contributions. A pass asks for the pages
   // behind surviving provenance; each subsequent pass knows strictly more set identities.
   for (;;) {
@@ -525,13 +673,48 @@ async function resolve(
             proxies.set(contributionKey(r.ref, i), [r, d, hash]);
           }
         }
-      const rev = { ref: r.ref, metadata: r.m.metadata, bases: r.m.bases, delta: { operations: ops } };
+      // The stored rows already apply the terminal's takes from whole bases.
+      const bases = standIns
+        ? r.m.bases.map((b) => (standIns.revisions.has(sel(b)) ? { identity: b.identity, digest: b.digest } : b))
+        : r.m.bases;
+      const rev = { ref: r.ref, metadata: r.m.metadata, bases, delta: { operations: ops } };
       source.set(rev, r);
     }
-    const revisionsList = [...source.keys()];
+    const revisionsList: PatchRevision[] = [...source.keys()];
+    let masks: ExactContributionMask[] | undefined;
+    const edgeExports = new Map<string, Export>();
+    const wholeOperations = new Map<PatchRevision, Map<number, Op>>();
+    if (standIns) {
+      const filled = await standIns.fill(revisionsList);
+      masks = filled.masks;
+      const whole = new Map(
+        Array.from(standIns.revisions, ([key, revision]) => {
+          const ops = filled.operations.get(key) ?? [];
+          const projected = new Map<number, Op>();
+          ops.forEach((op, i) => projected.set(i, op));
+          const rev = { ...revision, delta: { operations: ops.slice() } };
+          wholeOperations.set(rev, projected);
+          revisionsList.push(rev);
+          return [key, rev] as const;
+        }),
+      );
+      for (const [key, path] of preparedPaths) {
+        const exported: Export = new Map();
+        for (const { ref, operations } of path.revisions) {
+          const owner = whole.get(exactPatchRefKey(ref)) ?? invalid("missing prepared export revision");
+          const projected = new Map<number, Op>();
+          for (const { index, operation, original, targetOnly } of operations) {
+            if (!targetOnly) projected.set(index, operation);
+            owner.delta.operations[index] = original ?? operation;
+          }
+          exported.set(owner, projected);
+        }
+        edgeExports.set(key, exported);
+      }
+    }
     const pause = Symbol();
     const survivingMaterials = new Set<string>();
-    let final: { path: Export; replay: () => VariantResolution } | undefined;
+    let final: { path: Export; replay: () => VariantResolution; hydrate: Export[] } | undefined;
     function observe(chain: ResolvedGraph["provenance"]["metadataSets"][number][1], discover = false) {
       for (const p of chain) {
         const page = proxies.get(contributionKey(p.patch, p.operationIndex));
@@ -553,8 +736,23 @@ async function resolve(
         options.selection,
         rootDemand,
         {
-          plan(path, replay) {
-            final = { path, replay };
+          inspectTerminal: options.inspectContributions,
+          operationCount: (rev) =>
+            source.get(rev)?.m.operationCount ?? (standIns ? Number.MAX_SAFE_INTEGER : invalid("missing revision")),
+          masks: (ref) => (!standIns?.paths || sameExactPatchRef(ref, terminal) ? masks : undefined),
+          discoveryOwns: standIns?.discoveryOwns,
+          baseExport: (rev, index) => edgeExports.get(pathKey(rev.ref, index)),
+          ownOperations: (rev) => wholeOperations.get(rev),
+          // Dropped sets still check attachment compatibility. Dangling sets need their
+          // authored identities before replay can name the offending contribution.
+          inspectMetadataSet(chain, reason) {
+            observe(chain);
+            if (reason === "dangling" && pending.size) throw pause;
+          },
+          plan(path, replay, hydrate) {
+            final = { path, replay, hydrate };
+            // Derivation needs all selected Material bodies, even when the projection refuses.
+            if (options.inspectContributions) throw pause;
           },
           demand(rev) {
             return references((source.get(rev) ?? invalid("missing revision")).m, rev.delta.operations.filter(Boolean));
@@ -586,7 +784,7 @@ async function resolve(
       );
       for (const [id, chain] of draft.graph.provenance.metadataSets)
         if (!project || capture?.metadataSets.has(id)) observe(chain);
-      if (project && !pending.size) {
+      if ((project || lookupDemand) && !pending.size && !findNames.size) {
         if (capture) for (const { ref, m } of revisions.values()) capture.revision(ref, m.metadata);
         return {
           ...draft,
@@ -626,27 +824,32 @@ async function resolve(
       continue;
     }
     if (!final) invalid("missing sparse export");
-    for (const [revision, ops] of final.path) {
-      const r = source.get(revision) ?? invalid("missing Patch revision");
-      const wanted = new Set<number>();
-      for (const i of ops.keys()) {
-        const h = r.headers.get(i);
-        if (!h) continue;
-        const key = materialKey(h);
-        // A terminal Node mask can discard even an unshaken base's Material.
-        if (!survivingMaterials.has(key)) continue;
-        wanted.add(i);
+    for (const path of [final.path, ...final.hydrate])
+      for (const [revision, ops] of path) {
+        const r = source.get(revision);
+        if (!r) {
+          if (standIns) continue;
+          invalid("missing Patch revision");
+        }
+        const wanted = new Set<number>();
+        for (const i of ops.keys()) {
+          const h = r.headers.get(i);
+          if (!h) continue;
+          const key = materialKey(h);
+          // A terminal Node mask can discard even an unshaken base's Material.
+          if (!options.inspectContributions && !survivingMaterials.has(key)) continue;
+          wanted.add(i);
+        }
+        for (const [i, op] of await loadMaterials(r, wanted)) {
+          const selected = ops.get(i);
+          ops.set(
+            i,
+            (op.kind === "add-material" || op.kind === "edit-material") && selected?.kind === op.kind
+              ? { ...op, material: { ...op.material, about: selected.material.about } }
+              : op,
+          );
+        }
       }
-      for (const [i, op] of await loadMaterials(r, wanted)) {
-        const selected = ops.get(i);
-        ops.set(
-          i,
-          (op.kind === "add-material" || op.kind === "edit-material") && selected?.kind === op.kind
-            ? { ...op, material: { ...op.material, about: selected.material.about } }
-            : op,
-        );
-      }
-    }
     const resolution = final.replay();
     if (options.onSurvivingContribution) {
       const operations = new Map([...final.path].map(([revision, ops]) => [exactPatchRefKey(revision.ref), ops]));

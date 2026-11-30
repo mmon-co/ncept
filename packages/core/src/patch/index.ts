@@ -14,6 +14,10 @@ export {
   type SparseResolutionOptions,
 } from "./sparse.js";
 export * from "./sparse-bundles.js";
+export * from "./base-resolution.js";
+export * from "./notebook-overlay.js";
+export * from "./prepared-replay.js";
+export * from "./notebook-view.js";
 export * from "./sparse-variants.js";
 export { canonicalDelta } from "./material.js";
 export * from "./attachments.js";

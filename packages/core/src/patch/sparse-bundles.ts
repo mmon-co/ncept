@@ -22,7 +22,7 @@ import {
   type SparseResolutionOptions,
   type SparseResolution,
 } from "./sparse.js";
-import { notebookBaseSelection, type NodeAliases, type PatchSelection } from "./node-aliases.js";
+import { NO_NODE_ALIASES, notebookBaseSelection, type NodeAliases, type PatchSelection } from "./node-aliases.js";
 
 export interface SparseBundleOptions extends SparseResolutionOptions {
   readonly completeTerminal?: boolean;
@@ -198,12 +198,17 @@ export async function resolveSparseBundle(bundle: SparsePatchBundle, options?: S
   return (await verifySparseBundle(bundle, options)).graph;
 }
 
-export function sparseNotebookSelection(manifest: PatchManifest, aliases: NodeAliases): PatchSelection {
+export function sparseNotebookSelection(
+  manifest: PatchManifest,
+  aliases: NodeAliases = NO_NODE_ALIASES,
+): PatchSelection {
   return notebookBaseSelection(manifest.bases, aliases);
 }
 
+type AttachmentSources = Pick<ResolvedGraph, "materials" | "metadataSets" | "patchMetadata">;
+
 /** The authored content types and hashes present in this particular reading. */
-export function* resolvedGraphAttachments(graph: ResolvedGraph): IterableIterator<Attachment> {
+export function* resolvedGraphAttachments(graph: AttachmentSources): IterableIterator<Attachment> {
   for (const { content } of graph.materials) yield content;
   // Direct Material meta Attachments are dependencies too (as web's materialAttachments reads them).
   for (const { properties } of [
@@ -215,6 +220,6 @@ export function* resolvedGraphAttachments(graph: ResolvedGraph): IterableIterato
 }
 
 /** Blobs authorized by this reading, even when the same bundle can be read with another take. */
-export function resolvedGraphAttachmentHashes(graph: ResolvedGraph): ReadonlySet<Digest> {
+export function resolvedGraphAttachmentHashes(graph: AttachmentSources): ReadonlySet<Digest> {
   return new Set(Array.from(resolvedGraphAttachments(graph), ({ hash }) => hash));
 }

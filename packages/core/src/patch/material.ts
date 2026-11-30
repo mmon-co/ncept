@@ -1,5 +1,19 @@
 import { PatchCompileError } from "./errors.js";
 import { materialKey, type Material, type MaterialRef, type SemanticDelta } from "./model.js";
+import { isAttachment, isMaterialMeta } from "./metadata.js";
+
+export function materialBodyError(material: Material): PatchCompileError | undefined {
+  if (
+    !material.playground.trim() ||
+    !material.type.trim() ||
+    !material.id.trim() ||
+    !isAttachment(material.content) ||
+    !isMaterialMeta(material.meta)
+  )
+    return new PatchCompileError("invalid-bundle", `invalid material ${materialKey(material)}`);
+  if (!Array.isArray(material.about))
+    return new PatchCompileError("invalid-bundle", `invalid material ${materialKey(material)}: about must be a list`);
+}
 
 export function canonicalMaterial(material: Material): Material {
   const refs = material.dependsOn;
@@ -67,7 +81,10 @@ export function reachableMaterials(materials: readonly Material[], root: (materi
 }
 
 /** Only Materials with outgoing edges can take part in a cycle. Missing targets are resolved by the host. */
-export function requireAcyclicMaterialDependencies(materials: readonly Material[]): void {
+export function requireAcyclicMaterialDependencies(
+  materials: readonly Material[],
+  onCycle?: (error: PatchCompileError, region: readonly string[]) => void,
+): void {
   const incoming = new Map<string, number>();
   for (const material of materials) if (material.dependsOn?.length) incoming.set(materialKey(material), 0);
   if (incoming.size === 0) return;
@@ -87,6 +104,9 @@ export function requireAcyclicMaterialDependencies(materials: readonly Material[
       if (count === 0) ready.push(target);
     }
   }
-  if (incoming.size > 0)
-    throw new PatchCompileError("material-dependency-cycle", "Material dependencies contain a cycle");
+  if (incoming.size > 0) {
+    const error = new PatchCompileError("material-dependency-cycle", "Material dependencies contain a cycle");
+    if (!onCycle) throw error;
+    onCycle(error, [...incoming.keys()]);
+  }
 }
