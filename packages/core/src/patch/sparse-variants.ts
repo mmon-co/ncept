@@ -95,10 +95,18 @@ function merge(terminal: ExactPatchRef, views: readonly Omit<View, "terminal">[]
         }
       },
       async getChunk(d, owner) {
+        // A later view may carry synthesized chunks under the same owner's exact ref.
+        let refusal: SparsePatchStoreError | undefined;
         for (const { store } of views) {
-          const value = await store.getChunk(d, owner);
-          if (value) return value;
+          try {
+            const value = await store.getChunk(d, owner);
+            if (value) return value;
+          } catch (error) {
+            if (!(error instanceof SparsePatchStoreError)) throw error;
+            refusal ??= error;
+          }
         }
+        if (refusal) throw refusal;
       },
     },
   };
