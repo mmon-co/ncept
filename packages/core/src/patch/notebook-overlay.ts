@@ -48,7 +48,7 @@ import {
 } from "./model.js";
 import { applyTakes } from "./notebook-demand.js";
 import type { Export } from "./base-export.js";
-import { notebookBaseSelection, NO_NODE_ALIASES, type NodeAliases } from "./node-aliases.js";
+import { notebookBaseSelection, NO_NODE_ALIASES, storedNodeLookup, type NodeAliases } from "./node-aliases.js";
 import { relocateOperation } from "./copy.js";
 export type { PreparedBasePath } from "./sparse.js";
 
@@ -364,8 +364,7 @@ async function resolveTouchedEntities(
           "incompatible-revision",
           "Patch " + terminal.identity + " resolves to both " + terminal.digest + " and " + repeated.digest,
         );
-  const storedIds = new Map([...aliases].map(([qualified, relative]) => [relative, qualified]));
-  const storedNode = (id: NodeId) => storedIds.get(id) ?? id;
+  const storedNode = storedNodeLookup(aliases);
   const operations = own.delta.operations;
   if (!rootDemand) validateMetadataProperties(own.metadata.properties);
   for (const op of operations)

@@ -4,6 +4,7 @@ import { relocateOperation, relocateOperations, relocateBaseTake } from "./copy.
 import { relocateMissionSuggestions } from "./missions.js";
 import {
   NO_NODE_ALIASES,
+  storedNodeLookup,
   notebookBaseSelection,
   relativeNodeId,
   type NodeAliases,
@@ -831,10 +832,7 @@ export function resolveBundleUncached(
   const ordered = orderRevisions(bundle, roots, selection);
   const exports = new Map<string, Export>();
   const aliases = selection?.aliases ?? NO_NODE_ALIASES;
-  const stored = aliases.size
-    ? new Map(Array.from(aliases, ([qualified, relative]) => [relative, qualified]))
-    : undefined;
-  const storedNode = (id: NodeId) => stored?.get(id) ?? id;
+  const storedNode = storedNodeLookup(aliases);
   const resolve = (terminal: ExactPatchRef, path?: Export, names = aliases, inspect?: ResolutionInspection) =>
     resolveOrdered(
       terminal,

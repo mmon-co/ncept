@@ -73,6 +73,14 @@ export async function notebookBaseNodeIds(
   return declared;
 }
 
+/** Resolve Notebook-relative IDs to their stored names when reading a base. */
+export function storedNodeLookup(aliases: NodeAliases) {
+  const stored = aliases.size
+    ? new Map(Array.from(aliases, ([qualified, relative]) => [relative, qualified]))
+    : NO_NODE_ALIASES;
+  return (id: NodeId) => stored.get(id) ?? id;
+}
+
 /** The ID `id` reads as under `aliases`. */
 export function relativeNodeId(aliases: NodeAliases, id: NodeId): NodeId {
   return aliases.get(id) ?? id;
