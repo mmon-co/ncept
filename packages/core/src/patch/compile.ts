@@ -332,6 +332,8 @@ export async function compileSparseGraphDiff(
   selection?: PatchSelection,
   // New add-node operations can make additional aliases read relatively in the prospective Notebook.
   prospectiveSelection: PatchSelection | ((content: PatchContent) => Promise<PatchSelection>) | undefined = selection,
+  // A proposal can read more of its bases than its postimage takes.
+  prospectiveBases?: (operations: SemanticDelta["operations"]) => Promise<PatchContent["bases"]>,
 ): Promise<CompiledGraphDiff & { readonly content: PatchContent }> {
   const { terminal } = input;
   const { store } = sparseReader(input);
@@ -352,7 +354,12 @@ export async function compileSparseGraphDiff(
       await resolveSparsePatchView(ref, overlay, { selection: reading }, new Map([[exactPatchRefKey(ref), manifest]]))
     ).graph;
   }
-  const content = composePatch(own, operations, citations, retractions);
+  const content = composePatch(
+    prospectiveBases ? { ...own, bases: await prospectiveBases(operations) } : own,
+    operations,
+    citations,
+    retractions,
+  );
   try {
     return {
       ...finishDiff(

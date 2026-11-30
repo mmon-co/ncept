@@ -447,15 +447,8 @@ export function selectNodeSubset(graph: ResolvedGraph, nodes: ReadonlySet<NodeId
   });
 }
 
-/** The export of one direct base along one dependent's path. */
-export function takeBase(
-  graph: ResolvedGraph,
-  take: BaseTake,
-  operations: readonly SemanticOperation[],
-): SelectedGraph {
-  validateBaseTake(take);
-  const only = typeof take === "object" && take.kind === "only" ? take : undefined;
-  const nodes = new Set<NodeId>(only?.nodes),
+function baseReferences(graph: ResolvedGraph, operations: readonly SemanticOperation[], only = false) {
+  const nodes = new Set<NodeId>(),
     tagNames = new Set<string>(),
     extraRoots = new Set<string>();
   const edge = (id: EdgeId) => {
@@ -478,23 +471,6 @@ export function takeBase(
       else tag(s.name);
     }
   };
-  const masks = new Set(
-    operations.flatMap((op) =>
-      op.kind === "mask-contribution" && op.mask.entity.kind === "edge"
-        ? [contributionKey(op.mask.source, op.mask.operationIndex)]
-        : [],
-    ),
-  );
-  const traversal = masks.size
-    ? {
-        ...graph,
-        edges: graph.edges.filter((e) =>
-          provenanceOf(graph.provenance.edges, e.id)?.some(
-            (p) => !masks.has(contributionKey(p.patch, p.operationIndex)),
-          ),
-        ),
-      }
-    : graph;
   for (const op of operations) {
     if (op.kind === "edit-material") extraRoots.add(materialKey(op.material));
     if (op.kind === "add-material" || op.kind === "edit-material")
@@ -512,7 +488,45 @@ export function takeBase(
       for (const id of op.tag.metadataSets) subjects(graph.metadataSets.find((s) => s.id === id)?.subjects ?? []);
     }
   }
+  return { nodes, tagNames, extraRoots };
+}
+
+/** Node roots in a dependent's delta, before walking prerequisites. */
+export function baseReferencedNodes(
+  graph: ResolvedGraph,
+  operations: readonly SemanticOperation[],
+): ReadonlySet<NodeId> {
+  return baseReferences(graph, operations).nodes;
+}
+
+/** The export of one direct base along one dependent's path. */
+export function takeBase(
+  graph: ResolvedGraph,
+  take: BaseTake,
+  operations: readonly SemanticOperation[],
+): SelectedGraph {
+  validateBaseTake(take);
+  const only = typeof take === "object" && take.kind === "only" ? take : undefined;
+  const { nodes, tagNames, extraRoots } = baseReferences(graph, operations, only !== undefined);
+  for (const node of only?.nodes ?? []) nodes.add(node);
   if (!only) {
+    const masks = new Set(
+      operations.flatMap((op) =>
+        op.kind === "mask-contribution" && op.mask.entity.kind === "edge"
+          ? [contributionKey(op.mask.source, op.mask.operationIndex)]
+          : [],
+      ),
+    );
+    const traversal = masks.size
+      ? {
+          ...graph,
+          edges: graph.edges.filter((e) =>
+            provenanceOf(graph.provenance.edges, e.id)?.some(
+              (p) => !masks.has(contributionKey(p.patch, p.operationIndex)),
+            ),
+          ),
+        }
+      : graph;
     const reachable = coneFragment(
       traversal,
       graph.nodes.filter((n) => nodes.has(n.id)).map((n) => n.id),
