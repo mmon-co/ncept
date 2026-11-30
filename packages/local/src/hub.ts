@@ -13,6 +13,7 @@ import {
   isContentDigest,
   isMissionRevision,
   latestMissionRevision,
+  notebookBundleForRevision,
   isPatchId,
   migrateTheoryPatchClosure,
   PATCH_MISSIONS_PROPERTY,
@@ -274,7 +275,9 @@ export function connectHub(
 ): Host["hub"] {
   const base = hubBaseUrl(options.url);
   const resource = base + "/mcp";
-  const headers = { "User-Agent": options.userAgent ?? "@mmon-co/ncept-local/" + metadata.version };
+  const headers = {
+    "User-Agent": (options.userAgent ?? "@mmon-co/ncept-local/" + metadata.version) + " release-alias/1",
+  };
   async function connected<T>(
     operation: (call: <R>(name: string, args: Record<string, unknown>) => Promise<R>) => Promise<T>,
   ) {
@@ -428,9 +431,20 @@ export function connectHub(
           theoryPatchNeedsMigration(theory, pin),
         );
         if (rewrites.some(Boolean)) {
+          // The wire reading carries subject pages, not every keyed lookup directory.
+          // Reconstruct authored operations from those pages; the dense bundle checks their exact digests.
+          const store = bundleStore(bundle);
+          const contents = new Map(
+            await Promise.all(
+              bundle.manifests.map(
+                async ([digest, manifest]) =>
+                  [digest, await indexedPatchContentAsync(manifest, store.getChunk)] as const,
+              ),
+            ),
+          );
           const { terminal, revisions } = migrateTheoryPatchClosure(
             theory,
-            bundleStore(bundle).dense(bundle.terminal),
+            notebookBundleForRevision(bundle.terminal, contents),
             requirement,
             baseRequirements,
           );
