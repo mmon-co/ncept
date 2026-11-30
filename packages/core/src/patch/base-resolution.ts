@@ -46,7 +46,7 @@ export interface StoredBaseResolution {
   readonly pages: readonly (readonly [index: string, page: BaseResolutionPage])[];
 }
 export const MAX_BASE_RESOLUTION_PAGE_BYTES = 512 * 1024;
-export const BASE_RESOLUTION_VERSION = 10;
+export const BASE_RESOLUTION_VERSION = 11;
 export interface BaseResolutionSummary {
   readonly version: typeof BASE_RESOLUTION_VERSION;
   readonly directories: number;
@@ -129,8 +129,14 @@ export type BaseIndex =
   | "tagsBySubject"
   | "discoveryByContribution";
 export type BaseMaskTarget = readonly [BaseEntityKind, string] | "other";
-export const readBaseMaskTarget = (reader: BaseResolutionReader, source: ExactPatchRef, index: number) =>
-  get<BaseMaskTarget>(reader, address("target", contributionKey(source, index)));
+const targetsPerPage = 128;
+const targetPage = (ref: ExactPatchRef, page: number) => address("target", exactPatchRefKey(ref)) + ":" + page;
+const readTargetPage = indexPageReader<Record<number, BaseMaskTarget>>();
+export async function readBaseMaskTarget(reader: BaseResolutionReader, source: ExactPatchRef, index: number) {
+  const key = targetPage(source, Math.floor(index / targetsPerPage));
+  const targets = await readTargetPage(reader, key);
+  return targets?.[index % targetsPerPage];
+}
 export interface BaseResolutionState extends Pick<ResolvedGraph, "terminal" | "patchMetadata" | "patchOrder"> {
   takes?: readonly StoredBaseTake[];
   /** Each revision's authored bases, keyed by exactPatchRefKey, so partial bases can order among them. */
@@ -270,8 +276,62 @@ export const readBaseOpeningViolations = (reader: BaseResolutionReader) =>
   required<OpeningTarget[]>(reader, "openingViolations");
 export const readBaseEntity = <K extends BaseEntityKind>(reader: BaseResolutionReader, kind: K, id: string) =>
   get<StoredBaseEntity<K>>(reader, address(kind, id));
-export const readBaseIndex = async (reader: BaseResolutionReader, index: BaseIndex, key: string) =>
-  (await get<string[]>(reader, address(index, key))) ?? [];
+// Hash-prefix pages share both hits and misses across a resolution read. Large buckets
+// split on the next digit; an oversized posting list keeps its own fragment chain.
+type IndexBucket = Record<string, string[]> | true | string;
+const indexPrefix = (key: string) => key.slice(0, key.lastIndexOf(":") + 2);
+function indexPageReader<T>() {
+  const readers = new WeakMap<BaseResolutionReader, Map<string, Promise<T | undefined>>>();
+  return (reader: BaseResolutionReader, key: string) => {
+    let cache = readers.get(reader);
+    if (!cache) readers.set(reader, (cache = new Map()));
+    let page = cache.get(key);
+    if (!page) cache.set(key, (page = get<T>(reader, key)));
+    return page;
+  };
+}
+const readIndexBucket = indexPageReader<IndexBucket>();
+export async function readBaseIndex(reader: BaseResolutionReader, index: BaseIndex, id: string): Promise<string[]> {
+  const key = address(index, id);
+  for (let length = indexPrefix(key).length; length <= key.length; length++) {
+    const bucket = await readIndexBucket(reader, key.slice(0, length));
+    if (bucket === true) continue;
+    if (typeof bucket === "string") return bucket === key ? required<string[]>(reader, key + "/values") : [];
+    return bucket?.[key.slice(length)] ?? [];
+  }
+  throw new PatchCompileError("invalid-bundle", "invalid base resolution index branch " + key);
+}
+
+async function storeBaseIndexes(
+  put: (key: string, value: unknown) => Promise<void>,
+  indexes: ReadonlyMap<string, Set<string>>,
+) {
+  type Row = [string, Set<string>];
+  const encoder = new TextEncoder();
+  function group(rows: Iterable<Row>, prefixOf: (key: string) => string) {
+    const groups = new Map<string, Row[]>();
+    for (const row of rows) {
+      const prefix = prefixOf(row[0]);
+      const bucket = groups.get(prefix);
+      if (bucket) bucket.push(row);
+      else groups.set(prefix, [row]);
+    }
+    return groups;
+  }
+  async function store(prefix: string, rows: Row[]): Promise<void> {
+    const bucket = Object.fromEntries(rows.map(([key, values]) => [key.slice(prefix.length), [...values]]));
+    if (encoder.encode(JSON.stringify(bucket)).length <= 16 * 1024) return put(prefix, bucket);
+    const head = rows[0];
+    if (head && rows.length === 1) {
+      const [key, values] = head;
+      await put(prefix, key);
+      return put(key + "/values", [...values]);
+    }
+    await put(prefix, true);
+    for (const [child, entries] of group(rows, (key) => key.slice(0, prefix.length + 1))) await store(child, entries);
+  }
+  for (const [prefix, rows] of group(indexes, indexPrefix)) await store(prefix, rows);
+}
 /** Resolved incoming edges, in graph order. Outgoing edges cannot affect a prerequisite cone. */
 export const readBasePrerequisites = async (reader: BaseResolutionReader, node: NodeId) =>
   (await get<ResolvedGraph["edges"][number][]>(reader, address("prerequisites", node))) ?? [];
@@ -695,12 +755,15 @@ export async function writeBaseResolution(
       yield [address("static:" + kind, id), rows.get(key) ?? []] as const;
   }
   function* targetRows(rev: PatchRevision) {
-    for (const [i, op] of rev.delta.operations.entries()) {
-      if (!Object.hasOwn(rev.delta.operations, i)) continue;
-      yield [
-        address("target", contributionKey(rev.ref, i)),
-        op.kind === "mask-contribution" || op.kind === "define-tag" ? "other" : operationEntity(op),
-      ] as const;
+    const ops = rev.delta.operations;
+    for (let start = 0; start < ops.length; start += targetsPerPage) {
+      const targets: Record<number, BaseMaskTarget> = {};
+      for (let offset = 0; offset < targetsPerPage && start + offset < ops.length; offset++) {
+        const op = ops[start + offset];
+        if (!op) continue;
+        targets[offset] = op.kind === "mask-contribution" || op.kind === "define-tag" ? "other" : operationEntity(op);
+      }
+      if (Object.keys(targets).length) yield [targetPage(rev.ref, start / targetsPerPage), targets] as const;
     }
   }
   const { graph, staleMasks: graphStaleMasks } = await inspectSparseBase(
@@ -913,7 +976,7 @@ export async function writeBaseResolution(
     }
     await put("directory:" + i / size, directory);
   }
-  for (const [key, values] of indexes) await put(key, [...values]);
+  await storeBaseIndexes(put, indexes);
   return { version: BASE_RESOLUTION_VERSION, directories: Math.ceil(keys.length / size), pages: count() };
 }
 /**
