@@ -583,9 +583,8 @@ async function storedOwner(
 }
 
 /**
- * Replay a working variant whose base takes part of its source, standing in for that whole root of
- * the stored set: the set's stored closure, the variant's and the Notebook's own chunks, through the
- * same take and join resolver an inline reading uses.
+ * Replay a working variant when either its source or the Notebook's root has a take. The stored
+ * closure and the variant's own chunks let the resolver apply the take to the resulting reading.
  */
 async function replayNarrowingVariant(
   terminal: ExactPatchRef,
@@ -621,8 +620,8 @@ async function replayNarrowingVariant(
   return { graph, staleMasks: [...stale.values()] };
 }
 
-/** Insert a working variant above a ready prefix, then replay the Notebook. A variant taking
- * only part of its source replays the stored closure in place of that source. */
+/** Insert a working variant above a ready prefix, then replay the Notebook. With a take,
+ * replay the stored closure so the variant's contributions are narrowed along with its source. */
 export async function tryWorkingVariantReading(
   terminal: ExactPatchRef,
   store: SparsePatchStore,
@@ -656,8 +655,7 @@ export async function tryWorkingVariantReading(
     let revisions: PatchRevision[] | undefined;
     const bases = replaceReadingBases(original, roots, authored);
     const stacked = roots[original.bases.findIndex((b) => sameExactPatchRef(b, layer.source))];
-    // The stored set already represents the whole path this variant imports.
-    if (!stacked || !bases.some((base) => sameExactPatchRef(base, stacked) && base.take === undefined)) return;
+    if (!stacked || !bases.some((base) => sameExactPatchRef(base, stacked))) return;
     let staleMasks: readonly ExactContributionMask[] = [];
     let synthesized: PatchManifest | undefined;
     if (!sameExactPatchRef(authoredBase, stacked)) {
@@ -669,7 +667,7 @@ export async function tryWorkingVariantReading(
       synthesized = reading.overrides.get(exactPatchRefKey(variant.terminal));
     }
     const replaced = replaceBase(bases, stacked, variant.terminal);
-    if (authoredBase.take !== undefined)
+    if (authoredBase.take !== undefined || stacked.take !== undefined)
       return await replayNarrowingVariant(
         terminal,
         store,
