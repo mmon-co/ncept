@@ -129,8 +129,14 @@ export type BaseIndex =
   | "tagsBySubject"
   | "discoveryByContribution";
 export type BaseMaskTarget = readonly [BaseEntityKind, string] | "other";
-export const readBaseMaskTarget = (reader: BaseResolutionReader, source: ExactPatchRef, index: number) =>
-  get<BaseMaskTarget>(reader, address("target", contributionKey(source, index)));
+const targetsPerPage = 128;
+const targetPage = (ref: ExactPatchRef, page: number) => address("target", exactPatchRefKey(ref)) + ":" + page;
+const readTargetPage = indexPageReader<Record<number, BaseMaskTarget>>();
+export async function readBaseMaskTarget(reader: BaseResolutionReader, source: ExactPatchRef, index: number) {
+  const key = targetPage(source, Math.floor(index / targetsPerPage));
+  const targets = await readTargetPage(reader, key);
+  return targets?.[index % targetsPerPage];
+}
 export interface BaseResolutionState extends Pick<ResolvedGraph, "terminal" | "patchMetadata" | "patchOrder"> {
   takes?: readonly StoredBaseTake[];
   /** Each revision's authored bases, keyed by exactPatchRefKey, so partial bases can order among them. */
@@ -274,16 +280,21 @@ export const readBaseEntity = <K extends BaseEntityKind>(reader: BaseResolutionR
 // split on the next digit; an oversized posting list keeps its own fragment chain.
 type IndexBucket = Record<string, string[]> | true | string;
 const indexPrefix = (key: string) => key.slice(0, key.lastIndexOf(":") + 2);
-const indexBuckets = new WeakMap<BaseResolutionReader, Map<string, Promise<IndexBucket | undefined>>>();
+function indexPageReader<T>() {
+  const readers = new WeakMap<BaseResolutionReader, Map<string, Promise<T | undefined>>>();
+  return (reader: BaseResolutionReader, key: string) => {
+    let cache = readers.get(reader);
+    if (!cache) readers.set(reader, (cache = new Map()));
+    let page = cache.get(key);
+    if (!page) cache.set(key, (page = get<T>(reader, key)));
+    return page;
+  };
+}
+const readIndexBucket = indexPageReader<IndexBucket>();
 export async function readBaseIndex(reader: BaseResolutionReader, index: BaseIndex, id: string): Promise<string[]> {
   const key = address(index, id);
-  let cache = indexBuckets.get(reader);
-  if (!cache) indexBuckets.set(reader, (cache = new Map()));
   for (let length = indexPrefix(key).length; length <= key.length; length++) {
-    const prefix = key.slice(0, length);
-    let page = cache.get(prefix);
-    if (!page) cache.set(prefix, (page = get<IndexBucket>(reader, prefix)));
-    const bucket = await page;
+    const bucket = await readIndexBucket(reader, key.slice(0, length));
     if (bucket === true) continue;
     if (typeof bucket === "string") return bucket === key ? required<string[]>(reader, key + "/values") : [];
     return bucket?.[key.slice(length)] ?? [];
@@ -744,12 +755,15 @@ export async function writeBaseResolution(
       yield [address("static:" + kind, id), rows.get(key) ?? []] as const;
   }
   function* targetRows(rev: PatchRevision) {
-    for (const [i, op] of rev.delta.operations.entries()) {
-      if (!Object.hasOwn(rev.delta.operations, i)) continue;
-      yield [
-        address("target", contributionKey(rev.ref, i)),
-        op.kind === "mask-contribution" || op.kind === "define-tag" ? "other" : operationEntity(op),
-      ] as const;
+    const ops = rev.delta.operations;
+    for (let start = 0; start < ops.length; start += targetsPerPage) {
+      const targets: Record<number, BaseMaskTarget> = {};
+      for (let offset = 0; offset < targetsPerPage && start + offset < ops.length; offset++) {
+        const op = ops[start + offset];
+        if (!op) continue;
+        targets[offset] = op.kind === "mask-contribution" || op.kind === "define-tag" ? "other" : operationEntity(op);
+      }
+      if (Object.keys(targets).length) yield [targetPage(rev.ref, start / targetsPerPage), targets] as const;
     }
   }
   const { graph, staleMasks: graphStaleMasks } = await inspectSparseBase(

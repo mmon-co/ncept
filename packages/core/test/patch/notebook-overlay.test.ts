@@ -319,8 +319,13 @@ test("an edge mask changes a needed include without reading unrelated Nodes", as
             properties: {},
           },
         },
-        ...Array.from({ length: size - 2 }, (_, i) => node(`node-extra-${i}`)),
       ],
+    );
+    // Vary unrelated content without changing the exact contribution keys in the masked cone.
+    const unrelated = rev(
+      "patch-unrelated",
+      [],
+      Array.from({ length: size - 2 }, (_, i) => node(`node-extra-${i}`)),
     );
     const left = candidateRevision("patch-left", {
         ...emptyPatch(),
@@ -340,16 +345,17 @@ test("an edge mask changes a needed include without reading unrelated Nodes", as
     const cone: BaseQuery = { cone: { targets: ["node-b"] } };
     const check = async (include: BaseQuery, others: BaseRef[], ops: SemanticOperation[]) => {
       const f = await fixture(
-        [{ ...left.ref, take: { kind: "needed", include } }, ...others],
+        [{ ...left.ref, take: { kind: "needed", include } }, ...others, unrelated.ref],
         [mask, ...ops],
         source,
         left,
         right,
+        unrelated,
       );
       const full = () =>
         resolvePatchBundle({
           terminal: f.own.ref,
-          revisions: [source, left, ...(others.length ? [right] : []), f.own],
+          revisions: [source, left, ...(others.length ? [right] : []), unrelated, f.own],
         });
       let graph;
       try {
