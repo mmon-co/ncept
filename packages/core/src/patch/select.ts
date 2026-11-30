@@ -499,6 +499,16 @@ export function baseReferencedNodes(
   return baseReferences(graph, operations).nodes;
 }
 
+/** Does a dependent's delta take anything on this path, independent of its explicit include? */
+export function baseHasDeltaDemand(graph: ResolvedGraph, operations: readonly SemanticOperation[]): boolean {
+  const { nodes, tagNames, extraRoots } = baseReferences(graph, operations);
+  return (
+    tagNames.size > 0 ||
+    graph.nodes.some(({ id }) => nodes.has(id)) ||
+    graph.materials.some((m) => extraRoots.has(materialKey(m)))
+  );
+}
+
 /** The export of one direct base along one dependent's path. */
 export function takeBase(
   graph: ResolvedGraph,

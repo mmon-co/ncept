@@ -123,6 +123,70 @@ export async function applyTakes(
     if (!reevaluate.size || !t.maskSensitive) await projectTake(reader, t, operations, masked, false, changed);
 }
 
+async function deltaDemand(
+  reader: BaseResolutionReader,
+  i: number,
+  operations: readonly SemanticOperation[],
+  only: boolean,
+) {
+  const seeds = new Set<NodeId>(),
+    materials = new Set<string>(),
+    tags = new Set<string>();
+  async function seedEdge(id: EdgeId) {
+    const e = await readLatentEntity(reader, i, "edges", id);
+    if (e) {
+      seeds.add(e.from);
+      seeds.add(e.to);
+    }
+  }
+  async function seedSubjects(subjects: readonly MetadataSubject[]) {
+    for (const s of subjects) {
+      if (s.kind === "node") seeds.add(s.id);
+      else if (s.kind === "edge") await seedEdge(s.id);
+      else {
+        const tag = await readLatentEntity(reader, i, "tags", s.name);
+        if (tag) {
+          tags.add(s.name);
+          for (const n of tag.fragmentNodes) seeds.add(n);
+        }
+      }
+    }
+  }
+  for (const op of operations) {
+    if (op.kind === "edit-material") materials.add(materialKey(op.material));
+    if (op.kind === "edit-material" || op.kind === "add-material") {
+      for (const d of op.material.dependsOn ?? []) materials.add(materialKey(d));
+      if (!only) for (const n of op.material.about) seeds.add(n);
+    }
+    if (only) continue;
+    if (op.kind === "add-edge") {
+      seeds.add(op.edge.from);
+      seeds.add(op.edge.to);
+    }
+    if (op.kind === "add-metadata-set") await seedSubjects(op.metadataSet.subjects);
+    if (op.kind === "define-tag") {
+      for (const n of op.tag.nodes) seeds.add(n);
+      for (const e of op.tag.edges) await seedEdge(e);
+      for (const id of op.tag.metadataSets)
+        await seedSubjects((await readLatentEntity(reader, i, "metadataSets", id))?.subjects ?? []);
+    }
+  }
+  return { seeds, materials, tags };
+}
+
+/** Does the delta itself take anything on this path, independent of its explicit include? */
+export async function hasDeltaDemand(
+  reader: BaseResolutionReader,
+  i: number,
+  operations: readonly SemanticOperation[],
+) {
+  const { seeds, materials, tags } = await deltaDemand(reader, i, operations, false);
+  if (tags.size) return true;
+  for (const id of seeds) if (await readLatentEntity(reader, i, "nodes", id)) return true;
+  for (const id of materials) if (await readLatentEntity(reader, i, "materials", id)) return true;
+  return false;
+}
+
 async function projectTake(
   reader: BaseResolutionReader,
   { baseIndex: i, base }: StoredBaseTake,
@@ -135,11 +199,9 @@ async function projectTake(
   if (!take) return;
   const only = typeof take === "object" && take.kind === "only" && take;
   const include = typeof take === "object" && take.kind === "needed" && take.include;
-  const materials = new Set<string>(),
-    seeds = new Set<NodeId>(),
-    nodes = new Set<NodeId>(),
+  const { materials, seeds, tags } = await deltaDemand(reader, i, operations, !!only);
+  const nodes = new Set<NodeId>(),
     edges = new Set<EdgeId>(),
-    tags = new Set<string>(),
     sets = new Set<string>();
   const node = (id: NodeId) => readLatentEntity(reader, i, "nodes", id);
   const edge = (id: EdgeId) => readLatentEntity(reader, i, "edges", id);
@@ -180,45 +242,6 @@ async function projectTake(
     const e = await edge(id);
     return !!e && (await hasNode(e.from)) && (await hasNode(e.to));
   };
-  async function seedEdge(id: EdgeId) {
-    const e = await edge(id);
-    if (e) {
-      seeds.add(e.from);
-      seeds.add(e.to);
-    }
-  }
-  async function seedSubjects(subjects: readonly MetadataSubject[]) {
-    for (const s of subjects) {
-      if (s.kind === "node") seeds.add(s.id);
-      else if (s.kind === "edge") await seedEdge(s.id);
-      else {
-        const tag = await readLatentEntity(reader, i, "tags", s.name);
-        if (tag) {
-          tags.add(s.name);
-          for (const n of tag.fragmentNodes) seeds.add(n);
-        }
-      }
-    }
-  }
-  for (const op of operations) {
-    if (op.kind === "edit-material") materials.add(materialKey(op.material));
-    if (op.kind === "edit-material" || op.kind === "add-material") {
-      for (const d of op.material.dependsOn ?? []) materials.add(materialKey(d));
-      if (!only) for (const n of op.material.about) seeds.add(n);
-    }
-    if (only) continue;
-    if (op.kind === "add-edge") {
-      seeds.add(op.edge.from);
-      seeds.add(op.edge.to);
-    }
-    if (op.kind === "add-metadata-set") await seedSubjects(op.metadataSet.subjects);
-    if (op.kind === "define-tag") {
-      for (const n of op.tag.nodes) seeds.add(n);
-      for (const e of op.tag.edges) await seedEdge(e);
-      for (const id of op.tag.metadataSets)
-        await seedSubjects((await readLatentEntity(reader, i, "metadataSets", id))?.subjects ?? []);
-    }
-  }
   const extraRoots = new Set(materials);
   async function updateMember(
     kind: "nodes" | "edges" | "metadataSets",
