@@ -119,13 +119,14 @@ export async function resolveWithheldNotebookOverlay(
   prepared?: PreparedNotebookReplay,
   working?: ExactPatchRef,
   workingManifest?: PatchManifest,
+  aliases = NO_NODE_ALIASES,
 ): Promise<NotebookOverlay> {
   const state = await readBaseResolutionState(base);
   const manifest = await readSparseManifest(store, terminal);
   const demand = await sparseTakeDemand(store, terminal, manifest);
   const own = { ref: terminal, bases: availableBases, metadata: manifest.metadata, delta: { operations: [] } };
   const replayed = working && { ref: working, manifest, variant: workingManifest };
-  return resolveOverlay(own, store, base, state, prepared, demand, replayed);
+  return resolveOverlay(own, store, base, state, prepared, demand, replayed, aliases);
 }
 
 /** A working variant replayed in place of its source; variant overrides its authored manifest. */
