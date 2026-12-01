@@ -48,7 +48,14 @@ import {
 } from "./model.js";
 import { applyTakes } from "./notebook-demand.js";
 import type { Export } from "./base-export.js";
-import { notebookBaseSelection, NO_NODE_ALIASES, type NodeAliases } from "./node-aliases.js";
+import {
+  metadataAliasCandidates,
+  notebookAliasScope,
+  notebookBaseSelection,
+  type NotebookAliasInput,
+  type NotebookAliases,
+  type NotebookAliasScope,
+} from "./node-aliases.js";
 import { notebookTakeOperands } from "./copy.js";
 export type { PreparedBasePath } from "./sparse.js";
 
@@ -74,6 +81,7 @@ export type NotebookOverlayChange = {
  */
 export interface NotebookOverlay extends Pick<ResolvedGraph, "terminal" | "patchOrder" | "patchMetadata"> {
   staleMasks: BaseResolutionState["staleMasks"];
+  aliases?: NotebookAliases;
   changes: readonly NotebookOverlayChange[];
 }
 
@@ -99,14 +107,14 @@ export async function resolveNotebookOverlay(
   bases?: readonly BaseRef[],
   working?: ExactPatchRef,
   workingManifest?: PatchManifest,
-  aliases = NO_NODE_ALIASES,
+  aliases?: NotebookAliasInput,
 ): Promise<NotebookOverlay> {
   const state = await readBaseResolutionState(base);
   const manifest = await readSparseManifest(store, terminal);
   const own = await unpackPatchContentAsync(manifest, (d) => store.getChunk(d, terminal.digest));
   const revision = { ...own, ...(bases && { bases }), ref: terminal };
   const replayed = working && { ref: working, manifest, variant: workingManifest };
-  return resolveOverlay(revision, store, base, state, prepared, undefined, replayed, aliases);
+  return resolveOverlay(revision, store, base, state, prepared, undefined, replayed, notebookAliasScope(aliases));
 }
 
 /** An incomplete reading: only the available roots replay, using the Notebook's demand.
@@ -119,14 +127,14 @@ export async function resolveWithheldNotebookOverlay(
   prepared?: PreparedNotebookReplay,
   working?: ExactPatchRef,
   workingManifest?: PatchManifest,
-  aliases = NO_NODE_ALIASES,
+  aliases?: NotebookAliasInput,
 ): Promise<NotebookOverlay> {
   const state = await readBaseResolutionState(base);
   const manifest = await readSparseManifest(store, terminal);
   const demand = await sparseTakeDemand(store, terminal, manifest);
   const own = { ref: terminal, bases: availableBases, metadata: manifest.metadata, delta: { operations: [] } };
   const replayed = working && { ref: working, manifest, variant: workingManifest };
-  return resolveOverlay(own, store, base, state, prepared, demand, replayed, aliases);
+  return resolveOverlay(own, store, base, state, prepared, demand, replayed, notebookAliasScope(aliases));
 }
 
 /** A working variant replayed in place of its source; variant overrides its authored manifest. */
@@ -143,7 +151,7 @@ function resolveOverlay(
   prepared?: PreparedNotebookReplay,
   rootDemand?: readonly SemanticOperation[],
   working?: Replayed,
-  aliases = NO_NODE_ALIASES,
+  aliases: NotebookAliasScope = notebookAliasScope(),
 ) {
   const held = new Set(state.patchOrder.slice(0, -1).map(exactPatchRefKey));
   if (own.bases.some((b) => !held.has(exactPatchRefKey(b))))
@@ -164,7 +172,7 @@ async function resolvePartialBases(
   prepared?: PreparedNotebookReplay,
   rootDemand?: readonly SemanticOperation[],
   working?: Replayed,
-  aliases = NO_NODE_ALIASES,
+  aliases: NotebookAliasScope = notebookAliasScope(),
 ): Promise<NotebookOverlay> {
   const terminal = own.ref;
   const pages = new Map<string, ReturnType<BaseResolutionReader["page"]>>();
@@ -241,7 +249,7 @@ async function resolvePartialBases(
           for (const { kind, id } of state.refusals) await row(kind, id, true);
           for (const { kind, id } of prepared?.reorderedRows ?? []) await row(kind, id, true);
           for (const key of state.cycleRegion) await row("materials", key, true);
-          await touchAliases(base, touch, aliases);
+          await touchAliases(base, touch, aliases, own.delta.operations);
           if (state.takes?.length) {
             const ops = notebookTakeOperands(aliases).demand(rootDemand ?? own.delta.operations);
             await applyTakes(
@@ -326,13 +334,14 @@ async function resolvePartialBases(
         ...(working.variant ? [[exactPatchRefKey(working.ref), working.variant] as const] : []),
       ]),
   );
-  const { graph } = resolution;
-  const changes = emitChanges(touch, graph, ownLabels, baseLabels, aliases);
+  const { graph, aliases: appliedAliases } = resolution;
+  const changes = emitChanges(touch, graph, ownLabels, baseLabels, appliedAliases);
   return {
     terminal,
     patchOrder: graph.patchOrder,
     patchMetadata: graph.patchMetadata,
     staleMasks: [...state.staleMasks, ...resolution.staleMasks],
+    aliases: appliedAliases,
     changes,
   };
 }
@@ -342,7 +351,7 @@ async function resolveTouchedEntities(
   base: BaseResolutionReader,
   state: BaseResolutionState,
   rootDemand?: readonly SemanticOperation[],
-  aliases = NO_NODE_ALIASES,
+  aliases: NotebookAliasScope = notebookAliasScope(),
 ): Promise<NotebookOverlay> {
   const terminal = own.ref;
   const selected = new Map(own.bases.map((b) => [b.identity, b]));
@@ -374,9 +383,11 @@ async function resolveTouchedEntities(
   // so the same resolution checks see every surviving conflict and every repaired value.
   for (const { kind, id } of state.refusals) await row(kind, id, true);
   for (const key of state.cycleRegion) await row("materials", key, true);
-  await touchAliases(base, touch, aliases);
+  const metadataAliases = metadataAliasCandidates(aliases, operations);
+  await touchAliases(base, touch, aliases, operations);
   const masks: ExactContributionMask[] = [],
     staleMasks = [...state.staleMasks];
+  const resolveMetadataMasks: ((aliases: NotebookAliases) => void)[] = [];
   for (const [i, op] of operations.entries()) {
     const [kind, id] = operationEntity(op.kind === "mask-contribution" ? { ...op, mask: operands.mask(op.mask) } : op);
     const r = await row(kind, id);
@@ -389,7 +400,25 @@ async function resolveTouchedEntities(
     }
     let mask = op.mask;
     const replacement = selected.get(mask.source.identity);
+    const qualified =
+      mask.entity.kind === "metadata-set"
+        ? [...metadataAliases].filter(([, relative]) => relative === id).map(([name]) => name)
+        : [];
     if (replacement && !sameExactPatchRef(replacement, mask.source)) {
+      if (qualified.length) {
+        const alternate = await Promise.all(
+          qualified.map(async (name) => [name, await row("metadataSets", name, true)] as const),
+        );
+        changed.add(r);
+        resolveMetadataMasks.push(({ metadataSets }) => {
+          const target = [r, ...alternate.flatMap(([name, alt]) => (metadataSets.get(name) === id ? [alt] : []))]
+            .flatMap((candidate) => replacementTarget(candidate, mask, replacement) ?? [])
+            .sort((a, b) => a.provenance.operationIndex - b.provenance.operationIndex)[0];
+          if (target) masks.push({ ...mask, source: replacement, operationIndex: target.provenance.operationIndex });
+          else staleMasks.push(mask);
+        });
+        continue;
+      }
       const target = replacementTarget(r, mask, replacement);
       if (!target) {
         staleMasks.push(mask);
@@ -403,6 +432,20 @@ async function resolveTouchedEntities(
         staleMask(terminal, mask, "the operation index is invalid");
       const locator = await readBaseMaskTarget(base, mask.source, mask.operationIndex);
       if (!locator) staleMask(terminal, mask, "the source operation does not exist");
+      const name = locator !== "other" && locator[0] === "metadataSets" && qualified.find((id) => id === locator[1]);
+      if (name) {
+        const target = (await row("metadataSets", name, true)).targets.find(
+          (t) => keyOf(t.provenance) === contributionKey(mask.source, mask.operationIndex),
+        );
+        resolveMetadataMasks.push(({ metadataSets }) => {
+          if (metadataSets.get(name) !== id)
+            staleMask(terminal, mask, "the source operation contributes to a different entity");
+          if (mask.property !== undefined && !target?.properties?.includes(mask.property))
+            staleMask(terminal, mask, "the source operation does not contribute that metadata property");
+          masks.push(mask);
+        });
+        continue;
+      }
       if (locator === "other" || locator[0] !== kind || locator[1] !== id)
         staleMask(terminal, mask, "the source operation contributes to a different entity");
       const target = r.targets.find((t) => keyOf(t.provenance) === contributionKey(mask.source, mask.operationIndex));
@@ -495,7 +538,7 @@ async function resolveTouchedEntities(
     }
   }
   if (!rootDemand) scopes.set(exactPatchRefKey(terminal), path);
-  const { graph } = resolveOrdered(
+  const { graph, aliases: appliedAliases } = resolveOrdered(
     terminal,
     { revisions, closure: new Map() },
     undefined,
@@ -507,14 +550,17 @@ async function resolveTouchedEntities(
     undefined,
     undefined,
     {
-      masks,
+      masks(names) {
+        for (const resolve of resolveMetadataMasks) resolve(names);
+        return masks;
+      },
       discoveryOwns(name, source) {
         return ownLabels.has(name) || !!discoveries.get(keyOf(source))?.includes(name);
       },
     },
   );
-  const changes = emitChanges(touch, graph, ownLabels, baseLabels, aliases);
-  return { terminal, patchOrder, patchMetadata, staleMasks, changes };
+  const changes = emitChanges(touch, graph, ownLabels, baseLabels, appliedAliases);
+  return { terminal, patchOrder, patchMetadata, staleMasks, changes, aliases: appliedAliases };
 }
 
 type Row = TouchedRow & { stored?: StoredBaseEntity };
@@ -570,14 +616,29 @@ function touchedRows(base: BaseResolutionReader): TouchedRows {
 }
 
 /** Read every stored row a change to the touched rows can affect, touching those it may change. */
-async function touchAliases(base: BaseResolutionReader, { row }: TouchedRows, aliases: NodeAliases) {
-  for (const [qualified, relative] of aliases) {
+async function touchAliases(
+  base: BaseResolutionReader,
+  { row }: TouchedRows,
+  aliases: NotebookAliasScope,
+  own: readonly SemanticOperation[],
+) {
+  for (const [qualified, relative] of aliases.nodes) {
     await row("nodes", qualified, true);
     await row("nodes", relative, true);
     for (const id of await readBaseIndex(base, "edgesByEndpoint", qualified)) await row("edges", id, true);
     for (const id of await readBaseIndex(base, "materialsByAbout", qualified)) await row("materials", id, true);
     for (const id of await readBaseIndex(base, "setsBySubject", "node\0" + qualified))
       await row("metadataSets", id, true);
+  }
+  for (const [qualified, relative] of aliases.edges) {
+    await row("edges", qualified, true);
+    await row("edges", relative, true);
+    for (const id of await readBaseIndex(base, "setsBySubject", "edge\0" + qualified))
+      await row("metadataSets", id, true);
+  }
+  for (const [qualified, relative] of metadataAliasCandidates(aliases, own)) {
+    await row("metadataSets", qualified, true);
+    await row("metadataSets", relative, true);
   }
 }
 
@@ -683,18 +744,20 @@ function emitChanges(
   graph: ResolvedGraph,
   ownLabels: ReadonlySet<string>,
   baseLabels: ReadonlySet<string>,
-  aliases: NodeAliases,
+  aliases?: NotebookAliases,
 ) {
   const changes: NotebookOverlayChange[] = [];
   const emitted = new Set<Row>();
   const properties = new Map(graph.provenance.metadataProperties);
   const rank = new Map(graph.patchOrder.map((p, i) => [exactPatchRefKey(p), i]));
   const order = (p: ContributionProvenance) => (rank.get(exactPatchRefKey(p.patch)) ?? 0) * 2 ** 32 + p.operationIndex;
-  const nodeSources = new Map<string, Row[]>();
-  for (const [qualified, relative] of aliases) {
-    const source = rows.get("nodes\0" + qualified);
-    if (source) nodeSources.set(relative, [...(nodeSources.get(relative) ?? []), source]);
-  }
+  const aliasedSources = new Map<string, Row[]>();
+  for (const kind of ["nodes", "edges", "metadataSets"] as const)
+    for (const [qualified, relative] of aliases?.[kind] ?? []) {
+      const source = rows.get(kind + "\0" + qualified);
+      const key = kind + "\0" + relative;
+      if (source) aliasedSources.set(key, [...(aliasedSources.get(key) ?? []), source]);
+    }
   function resolved<K extends BaseEntityKind, I extends string, V>(
     kind: K,
     values: readonly V[],
@@ -707,7 +770,7 @@ function emitChanges(
       if (!r || !changed.has(r)) return [];
       emitted.add(r);
       // A relative row inherits the insertion order of its first contribution, masked or not.
-      const sources = kind === "nodes" ? (nodeSources.get(id) ?? []) : [];
+      const sources = aliasedSources.get(kind + "\0" + id) ?? [];
       const firstContribution = [r, ...sources]
         .flatMap(candidates)
         .reduce<ContributionProvenance | undefined>(

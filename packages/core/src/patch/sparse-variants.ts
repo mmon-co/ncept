@@ -33,7 +33,7 @@ import {
   type SemanticOperation as Op,
 } from "./model.js";
 import { canonicalJson } from "../digest.js";
-import { notebookBaseSelection, type NodeAliases } from "./node-aliases.js";
+import { notebookBaseSelection, type NotebookAliasInput } from "./node-aliases.js";
 import {
   contributedValue,
   matchesMask,
@@ -443,7 +443,7 @@ function resolvePrefixReading(
   withheld: boolean,
   working?: ExactPatchRef,
   workingManifest?: PatchManifest,
-  aliases?: NodeAliases,
+  aliases?: NotebookAliasInput,
 ) {
   return withheld
     ? resolveWithheldNotebookOverlay(
@@ -466,7 +466,7 @@ export async function tryVariantPrefixOverlay(
   original: BaseSet,
   prefix: VariantPrefixReading,
   availableBases?: readonly BaseRef[],
-  aliases?: NodeAliases,
+  aliases?: NotebookAliasInput,
 ) {
   const bases = availableBases ?? (await readSparseManifest(store, terminal)).bases;
   const replaced = await variantReadingBases(original, prefix.base, bases);
@@ -616,7 +616,7 @@ async function replayNarrowingVariant(
   variant: View,
   withheld: boolean,
   rebasedMasks: readonly ExactContributionMask[],
-  aliases?: NodeAliases,
+  aliases?: NotebookAliasInput,
 ): Promise<VariantResolution> {
   const m = await readSparseManifest(store, terminal);
   const unpack = async (read: View, manifest: PatchManifest) => ({
@@ -633,7 +633,7 @@ async function replayNarrowingVariant(
     undefined,
     undefined,
     withheld ? bases : undefined,
-    aliases?.size ? notebookBaseSelection(bases, aliases) : undefined,
+    aliases ? notebookBaseSelection(bases, aliases) : undefined,
     demand,
   );
   const stale = new Map(
@@ -652,7 +652,7 @@ export async function tryWorkingVariantReading(
   layer: VariantLayerRefs,
   variant: SparsePatchInput,
   availableBases?: readonly BaseRef[],
-  aliases?: NodeAliases,
+  aliases?: NotebookAliasInput,
 ) {
   try {
     let reading = view(variant);
@@ -730,7 +730,7 @@ export async function resolveVariantPrefixOverlay(
   store: SparsePatchStore,
   prefixes: readonly (VariantPrefixReading | undefined)[],
   availableBases?: readonly BaseRef[],
-  aliases?: NodeAliases,
+  aliases?: NotebookAliasInput,
 ): Promise<VariantPrefixReading & { overlay: NotebookOverlay }> {
   const [own, ...longer] = prefixes;
   if (!own) return invalid("missing the Notebook's own base set");

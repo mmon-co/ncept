@@ -6,11 +6,10 @@ import {
   packPatchContent,
   extractSparseClosure,
   NO_NODE_ALIASES,
-  notebookNodeAliases,
+  notebookStructuralAliases,
   packedPatchReader,
   readSparseStructure,
-  declaredNodeIds,
-  notebookBaseNodeIds,
+  notebookBaseStructure,
   type NodeNamespace,
   type PatchSelection,
   sparseNotebookSelection,
@@ -76,18 +75,17 @@ export class PackedPatches {
     const selection = sparseNotebookSelection(manifest, NO_NODE_ALIASES);
     if (!namespaces?.length || !manifest.bases.length) return selection;
     const reader = packedPatchReader(this.getChunk);
-    async function declarations(m: PatchManifest) {
-      const ops = await readSparseStructure(reader, m, false);
-      return declaredNodeIds(ops.values());
-    }
-    const own = await declarations(manifest);
-    if (!own.length) return selection;
-    const baseDeclared = await notebookBaseNodeIds(terminal, manifest.bases, async (ref) => {
-      const base = this.manifests.get(ref.digest);
-      if (!base) throw new Error("missing Patch manifest: " + ref.digest);
-      return { bases: base.bases, nodes: await declarations(base) };
-    });
-    return sparseNotebookSelection(manifest, notebookNodeAliases(namespaces, own, baseDeclared));
+    const structure = async (m: PatchManifest) => (await readSparseStructure(reader, m, false)).values();
+    const own = [...(await structure(manifest))];
+    const structural = own.some((op) => op.kind === "add-node" || op.kind === "add-edge");
+    const base = structural
+      ? await notebookBaseStructure(terminal, manifest.bases, async (ref) => {
+          const m = this.manifests.get(ref.digest);
+          if (!m) throw new Error("missing Patch manifest: " + ref.digest);
+          return { bases: m.bases, operations: await structure(m) };
+        })
+      : [];
+    return sparseNotebookSelection(manifest, notebookStructuralAliases(namespaces, own, base));
   }
   async reading(terminal: ExactPatchRef, namespaces?: readonly NodeNamespace[]) {
     const selection = await this.notebookSelection(terminal, namespaces);

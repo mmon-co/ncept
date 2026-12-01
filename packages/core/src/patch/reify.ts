@@ -18,7 +18,9 @@ import {
   NO_NOTEBOOK_ALIASES,
   publisherNamespaces,
   relativeNodeId,
-  type NodeAliases,
+  storedIdLookup,
+  notebookAliasScope,
+  type NotebookAliasInput,
   type NodeNamespace,
   type NotebookAliases,
 } from "./node-aliases.js";
@@ -132,9 +134,11 @@ function fromGraphs(
   view: SelectedGraph,
   graphs: ResolvedGraph[],
   closure: ReadonlyMap<string, RevisionHeader>,
-  aliases = NO_NODE_ALIASES,
+  aliases = NO_NOTEBOOK_ALIASES,
 ): Inheritance {
-  const stored = new Map(Array.from(aliases, ([absolute, relative]) => [relative, absolute]));
+  const node = storedIdLookup(aliases.nodes),
+    edge = storedIdLookup(aliases.edges),
+    metadata = storedIdLookup(aliases.metadataSets);
   // Only compare real contributions to kept entities: the sparse planning graph may
   // contain anonymous MetadataSets whose sole purpose is to distinguish possible takes.
   const exposed = new Set<string>();
@@ -162,20 +166,23 @@ function fromGraphs(
   for (const { provenance: base } of graphs) {
     const kept = view.provenance;
     for (const { id } of view.nodes) {
-      const absolute = stored.get(id) ?? id;
+      const absolute = node(id);
       compare({ kind: "node", id: absolute }, provenanceOf(base.nodes, absolute), provenanceOf(kept.nodes, id));
     }
-    for (const { id } of view.edges)
-      compare({ kind: "edge", id }, provenanceOf(base.edges, id), provenanceOf(kept.edges, id));
+    for (const { id } of view.edges) {
+      const absolute = edge(id);
+      compare({ kind: "edge", id: absolute }, provenanceOf(base.edges, absolute), provenanceOf(kept.edges, id));
+    }
     for (const { id, playground } of view.materials) {
       const entity = { kind: "material", id, playground } as const,
         key = materialKey(entity);
       compare(entity, provenanceOf(base.materials, key), provenanceOf(kept.materials, key));
     }
     for (const { id } of view.metadataSets) {
-      const entity = { kind: "metadata-set", id } as const;
-      compare(entity, provenanceOf(base.metadataSets, id), provenanceOf(kept.metadataSets, id));
-      for (const [property, chain] of Object.entries(provenanceOf(base.metadataProperties, id) ?? {}))
+      const absolute = metadata(id);
+      const entity = { kind: "metadata-set", id: absolute } as const;
+      compare(entity, provenanceOf(base.metadataSets, absolute), provenanceOf(kept.metadataSets, id));
+      for (const [property, chain] of Object.entries(provenanceOf(base.metadataProperties, absolute) ?? {}))
         compare(entity, chain, provenanceOf(kept.metadataProperties, id)?.[property], property);
     }
   }
@@ -190,7 +197,12 @@ function fromGraphs(
   for (const graph of graphs)
     for (const tag of graph.tags) {
       const contributions = definedTags.get(tag.name) ?? [];
-      contributions.push(aliases.size ? { ...tag, nodes: tag.nodes.map((id) => relativeNodeId(aliases, id)) } : tag);
+      contributions.push({
+        ...tag,
+        nodes: tag.nodes.map((id) => relativeNodeId(aliases.nodes, id)),
+        edges: tag.edges.map((id) => relativeNodeId(aliases.edges, id)),
+        metadataSets: tag.metadataSets.map((id) => relativeNodeId(aliases.metadataSets, id)),
+      });
       definedTags.set(tag.name, contributions);
     }
   const generatedTags = new Set<string>();
@@ -207,11 +219,13 @@ function captureBase(
   base: ResolvedGraph,
   view: SelectedGraph,
   ops: readonly SemanticOperation[],
-  aliases: NodeAliases,
+  aliases: NotebookAliases,
 ): PatchContent["bases"][number] {
-  const stored = new Map(Array.from(aliases, ([absolute, relative]) => [relative, absolute]));
-  const absolute = (id: NodeId) => stored.get(id) ?? id;
-  if (stored.size) ops = relocateOperations({ operations: ops }, absolute);
+  const node = storedIdLookup(aliases.nodes),
+    edge = storedIdLookup(aliases.edges),
+    metadata = storedIdLookup(aliases.metadataSets);
+  if (aliases.nodes.size || aliases.edges.size || aliases.metadataSets.size)
+    ops = relocateOperations({ operations: ops }, node, { edge, metadata });
   const bare = base.terminal;
   const ids = <K extends string>(values: readonly { id: K }[]) => values.map((v) => v.id);
   const common = <T extends { id: string }>(a: readonly T[], b: readonly T[]) => {
@@ -221,20 +235,33 @@ function captureBase(
   const nodes = ids(
       common(
         base.nodes,
-        view.nodes.map(({ id }) => ({ id: absolute(id) })),
+        view.nodes.map(({ id }) => ({ id: node(id) })),
       ),
     ),
-    edges = ids(common(base.edges, view.edges));
+    edges = ids(
+      common(
+        base.edges,
+        view.edges.map(({ id }) => ({ id: edge(id) })),
+      ),
+    );
   const viewSets = new Map(
     view.metadataSets.map((s) => [
-      s.id,
-      new Set(s.subjects.map((v) => canonicalJson(v.kind === "node" ? { ...v, id: absolute(v.id) } : v))),
+      metadata(s.id),
+      new Set(
+        s.subjects.map((v) =>
+          canonicalJson(
+            v.kind === "node" ? { ...v, id: node(v.id) } : v.kind === "edge" ? { ...v, id: edge(v.id) } : v,
+          ),
+        ),
+      ),
     ]),
   );
-  const sets = common(base.metadataSets, view.metadataSets).map((s) => ({
-    ...s,
-    subjects: s.subjects.filter((v) => viewSets.get(s.id)?.has(canonicalJson(v))),
-  }));
+  const sets = base.metadataSets
+    .filter((s) => viewSets.has(s.id))
+    .map((s) => ({
+      ...s,
+      subjects: s.subjects.filter((v) => viewSets.get(s.id)?.has(canonicalJson(v))),
+    }));
   const visible = new Set(view.materials.map(materialKey));
   const materials = base.materials.filter((m) => visible.has(materialKey(m)));
   const equal = (a: unknown, b: unknown) => canonicalJson(a) === canonicalJson(b);
@@ -295,13 +322,14 @@ export async function reifySparseView(
     bundle: SparsePatchInput;
     bases: readonly ExactPatchRef[];
     take?: BaseTake;
-    aliases?: NodeAliases;
+    aliases?: NotebookAliasInput;
     preserveNodeIds?: true;
   },
 ): Promise<PatchContent> {
   const input = sparseReader(retained.bundle);
   const { store } = input;
-  const { aliases = NO_NODE_ALIASES, preserveNodeIds } = retained;
+  const { preserveNodeIds } = retained;
+  const aliases = notebookAliasScope(retained.aliases);
   const terminal = await readSparseManifest(store, input.terminal);
   const bases = retainedRefs(view, { ref: input.terminal, bases: terminal.bases }, retained.bases);
   const closure = new Map<string, RevisionHeader>();
@@ -332,7 +360,8 @@ export async function reifySparseView(
       preserveNodeIds,
     );
   }
-  const metadataSets = new Set(view.metadataSets.map((set) => set.id));
+  const stored = storedIdLookup(aliases.metadataSets);
+  const metadataSets = new Set(view.metadataSets.map((set) => stored(set.id)));
   for (const { identity, digest } of bases) {
     const resolved = await resolveSparsePatchView({ identity, digest }, store, {}, undefined, {
       metadataSets,
@@ -359,11 +388,13 @@ function capture(
   inherited: Inheritance,
   destination?: PatchInstanceId,
   bases?: PatchContent["bases"],
-  aliases = NO_NODE_ALIASES,
+  aliases = NO_NOTEBOOK_ALIASES,
   preserveNodeIds?: true,
 ): PatchContent {
-  // Scratch Notebooks need their local add-node to keep reading retained Nodes relatively.
-  const relative = new Set(preserveNodeIds ? aliases.values() : []);
+  // Scratch Notebooks keep their short declarations so the same aliases apply.
+  const relativeNodes = new Set(preserveNodeIds ? aliases.nodes.values() : []);
+  const relativeEdges = new Set(preserveNodeIds ? aliases.edges.values() : []);
+  const relativeSets = new Set(preserveNodeIds ? aliases.metadataSets.values() : []);
   const masked = new Set(
     inherited.masks
       .filter((mask) => mask.property === undefined)
@@ -414,11 +445,14 @@ function capture(
           metadataSet: { ...metadataSet, properties: { ...prior?.metadataSet.properties, [key]: value } },
         });
       }
-      if (!inheritedEntity && groups.size === 0) {
+      if ((!inheritedEntity || relativeSets.has(metadataSet.id)) && groups.size === 0) {
         const source = provenanceOf(view.provenance.metadataSets, metadataSet.id)?.at(-1);
         if (source === undefined)
           throw new PatchCompileError("invalid-bundle", `missing provenance for '${metadataSet.id}'`);
-        groups.set(contributionKey(source.patch, source.operationIndex), { source, metadataSet });
+        groups.set(contributionKey(source.patch, source.operationIndex), {
+          source,
+          metadataSet: inheritedEntity ? { ...metadataSet, properties: {} } : metadataSet,
+        });
       }
       return [...groups.values()];
     })
@@ -455,10 +489,10 @@ function capture(
   const operations: SemanticOperation[] = [
     ...inherited.masks.map((mask) => ({ kind: "mask-contribution" as const, mask })),
     ...view.nodes
-      .filter((node) => relative.has(node.id) || !inheritsEntity(provenanceOf(view.provenance.nodes, node.id)))
+      .filter((node) => relativeNodes.has(node.id) || !inheritsEntity(provenanceOf(view.provenance.nodes, node.id)))
       .map((node) => ({ kind: "add-node" as const, node })),
     ...view.edges
-      .filter((edge) => !inheritsEntity(provenanceOf(view.provenance.edges, edge.id)))
+      .filter((edge) => relativeEdges.has(edge.id) || !inheritsEntity(provenanceOf(view.provenance.edges, edge.id)))
       .map((edge) => ({ kind: "add-edge" as const, edge })),
     ...view.materials.flatMap((material) => {
       const chain = provenanceOf(view.provenance.materials, materialKey(material));

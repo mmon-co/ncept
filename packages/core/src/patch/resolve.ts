@@ -3,10 +3,13 @@ import { maskSensitiveQuery, takeBase } from "./select.js";
 import { notebookTakeOperands, relocateOperation } from "./copy.js";
 import { relocateMissionSuggestions } from "./missions.js";
 import {
-  NO_NODE_ALIASES,
+  NO_NOTEBOOK_ALIASES,
+  metadataAliasCandidates,
   notebookBaseSelection,
   relativeNodeId,
-  type NodeAliases,
+  type NotebookAliases,
+  type NotebookAliasInput,
+  type NotebookAliasScope,
   type PatchSelection,
 } from "./node-aliases.js";
 import { joinExport, narrowExport, type Export } from "./base-export.js";
@@ -149,7 +152,7 @@ function validateMaskTarget(
   owner: ExactPatchRef,
   mask: ExactContributionMask,
   appliedRevisions: ReadonlyMap<string, PatchRevision>,
-  aliases: NodeAliases,
+  aliases: NotebookAliases,
   operationCount?: ResolutionPlanHooks["operationCount"],
 ): void {
   const source = appliedRevisions.get(exactPatchRefKey(mask.source));
@@ -173,7 +176,7 @@ function validateMaskTarget(
 function replacementMask(
   mask: ExactContributionMask,
   revision: PatchRevision | undefined,
-  aliases?: NodeAliases,
+  aliases?: NotebookAliases,
 ): ExactContributionMask | undefined {
   const index = revision?.delta.operations.findIndex(
     (op, i, ops) =>
@@ -190,16 +193,19 @@ function replacementMask(
 export function matchesMask(
   operation: SemanticOperation,
   mask: ExactContributionMask,
-  aliases = NO_NODE_ALIASES,
+  aliases = NO_NOTEBOOK_ALIASES,
 ): boolean {
   return (
     (operation.kind === "add-node" &&
       mask.entity.kind === "node" &&
-      relativeNodeId(aliases, operation.node.id) === relativeNodeId(aliases, mask.entity.id)) ||
-    (operation.kind === "add-edge" && mask.entity.kind === "edge" && operation.edge.id === mask.entity.id) ||
+      relativeNodeId(aliases.nodes, operation.node.id) === relativeNodeId(aliases.nodes, mask.entity.id)) ||
+    (operation.kind === "add-edge" &&
+      mask.entity.kind === "edge" &&
+      relativeNodeId(aliases.edges, operation.edge.id) === relativeNodeId(aliases.edges, mask.entity.id)) ||
     (operation.kind === "add-metadata-set" &&
       mask.entity.kind === "metadata-set" &&
-      operation.metadataSet.id === mask.entity.id) ||
+      relativeNodeId(aliases.metadataSets, operation.metadataSet.id) ===
+        relativeNodeId(aliases.metadataSets, mask.entity.id)) ||
     ((operation.kind === "add-material" || operation.kind === "edit-material") &&
       mask.entity.kind === "material" &&
       materialKey(operation.material) === materialKey(mask.entity)) ||
@@ -215,7 +221,7 @@ function registerMask(
   appliedRevisions: ReadonlyMap<string, PatchRevision>,
   maskedContributions: Set<string>,
   maskedProperties: Set<string>,
-  aliases: NodeAliases,
+  aliases: NotebookAliases,
   operationCount?: ResolutionPlanHooks["operationCount"],
 ): void {
   validateMaskTarget(owner, mask, appliedRevisions, aliases, operationCount);
@@ -230,6 +236,7 @@ export interface VariantResolution {
   readonly graph: ResolvedGraph;
   /** Original authored masks, suitable for a translator's to-do list. */
   readonly staleMasks: readonly ExactContributionMask[];
+  readonly aliases?: NotebookAliases;
 }
 
 export function contributedValue(operation: SemanticOperation, mask: ExactContributionMask): unknown {
@@ -588,7 +595,7 @@ function collectOperation(
   operation: PatchRevision["delta"]["operations"][number],
   operationIndex: number,
   collection: ContributionCollection,
-  aliases: NodeAliases,
+  aliases: NotebookAliases,
 ): void {
   const provenance = { patch: owner, operationIndex };
   if (operation.kind === "add-node") {
@@ -651,11 +658,11 @@ function mergeMetadataProperties(
   return { properties, provenance };
 }
 
-const notebookSelections = new WeakMap<ClosedPatchBundle, WeakMap<NodeAliases, PatchSelection>>();
+const notebookSelections = new WeakMap<ClosedPatchBundle, WeakMap<NotebookAliasInput, PatchSelection>>();
 
 /** Direct Notebook bindings select resolution without rewriting authored history. The same
  * selection identity lets compile, read and acceptance checks share the bundle's resolution. */
-export function notebookSelection(bundle: ClosedPatchBundle, aliases: NodeAliases): PatchSelection {
+export function notebookSelection(bundle: ClosedPatchBundle, aliases: NotebookAliasInput): PatchSelection {
   let selections = notebookSelections.get(bundle);
   if (!selections) notebookSelections.set(bundle, (selections = new WeakMap()));
   const cached = selections.get(aliases);
@@ -830,7 +837,7 @@ export function resolveBundleUncached(
 ): VariantResolution {
   const ordered = orderRevisions(bundle, roots, selection);
   const exports = new Map<string, Export>();
-  const aliases = selection?.aliases ?? NO_NODE_ALIASES;
+  const aliases = selection?.aliases ?? NO_NOTEBOOK_ALIASES;
   const operands = notebookTakeOperands(aliases);
   const resolve = (terminal: ExactPatchRef, path?: Export, names = aliases, inspect?: ResolutionInspection) =>
     resolveOrdered(
@@ -849,13 +856,14 @@ export function resolveBundleUncached(
     );
   if (
     !hooks &&
+    !aliases.metadataNamespaces?.length &&
     !roots?.some((b) => b.take !== undefined) &&
     !ordered.revisions.some((r) => r.bases.some((b) => b.take !== undefined))
   )
     return resolve(bundle.terminal);
   const graphs = new Map<string, ResolvedGraph>();
   const selectedRevisions = new Map(ordered.revisions.map((r) => [exactPatchRefKey(r.ref), r]));
-  const demand = (ops: readonly SemanticOperation[], names: NodeAliases) =>
+  const demand = (ops: readonly SemanticOperation[], names: NotebookAliases) =>
     selection
       ? ops.flatMap((op): SemanticOperation[] => {
           if (op.kind !== "mask-contribution") return [op];
@@ -870,12 +878,13 @@ export function resolveBundleUncached(
     graph: ResolvedGraph,
     take: NonNullable<BaseRef["take"]>,
     ops: readonly SemanticOperation[],
-    names: NodeAliases,
+    names: NotebookAliases,
   ) => {
     const references = demand(ops, names);
     // Narrow paths in authored names. Only the Notebook's own take and demand speak relative IDs.
-    const storedTake = names.size ? operands.take(take) : take;
-    const storedReferences = names.size ? operands.demand(references) : references;
+    const effective = names === aliases ? operands : notebookTakeOperands(names);
+    const storedTake = effective.take(take);
+    const storedReferences = effective.demand(references);
     hooks?.beforeTake?.(graph, storedTake, storedReferences);
     return narrowExport(source, takeBase(graph, storedTake, storedReferences));
   };
@@ -895,14 +904,14 @@ export function resolveBundleUncached(
       const prepared = hooks?.baseExport?.(revision, index);
       let narrowed = prepared ?? source;
       if (!prepared && base.take !== undefined) {
-        const graph = graphs.get(key) ?? resolve(ref, source, NO_NODE_ALIASES).graph;
+        const graph = graphs.get(key) ?? resolve(ref, source, NO_NOTEBOOK_ALIASES).graph;
         graphs.set(key, graph);
         narrowed = narrow(
           source,
           graph,
           base.take,
           hooks?.demand?.(revision) ?? revision.delta.operations,
-          sameExactPatchRef(revision.ref, bundle.terminal) ? aliases : NO_NODE_ALIASES,
+          sameExactPatchRef(revision.ref, bundle.terminal) ? aliases : NO_NOTEBOOK_ALIASES,
         );
         if (inspect?.taken && sameExactPatchRef(revision.ref, bundle.terminal))
           taken.push({ index, base, ref, source });
@@ -928,14 +937,14 @@ export function resolveBundleUncached(
       joinExport(
         path,
         root.take
-          ? narrow(source, resolve(root, source, NO_NODE_ALIASES).graph, root.take, rootDemand, aliases)
+          ? narrow(source, resolve(root, source, NO_NOTEBOOK_ALIASES).graph, root.take, rootDemand, aliases)
           : source,
       );
   }
   const replay = () => {
     for (const { index, base, ref, source } of taken) {
       if (!base.take) continue;
-      const graph = resolve(ref, source, NO_NODE_ALIASES).graph;
+      const graph = resolve(ref, source, NO_NOTEBOOK_ALIASES).graph;
       inspect?.taken?.(index, base, graph, source, narrowExport(source, takeBase(graph, base.take, [])), exports);
     }
     if (staticPath)
@@ -950,6 +959,112 @@ export function resolveBundleUncached(
   return replay();
 }
 
+type ReadOperation = (owner: ExactPatchRef, operation: SemanticOperation) => SemanticOperation;
+
+function mergeAttachments(
+  active: readonly Contribution<MetadataSet>[],
+  revisions: ReadonlyMap<string, PatchRevision>,
+  exports: ReadonlyMap<string, Export> | undefined,
+  read: ReadOperation,
+) {
+  const first = active[0],
+    last = active.at(-1);
+  if (!first || !last) return { subjects: [], compatible: true };
+  if (active.every(({ value }) => sameMetadataSubjects(first.value, value)))
+    return { subjects: last.value.subjects, compatible: true };
+
+  // An overlay inherits the attachment it saw on its own path. Another adoption can
+  // widen that same set without moving it or invalidating the overlay's properties.
+  const prior: { owner: PatchRevision; index: number; authored: MetadataSet }[] = [];
+  let compatible = true;
+  for (const { provenance } of active) {
+    const key = exactPatchRefKey(provenance.patch);
+    const owner = revisions.get(key);
+    const original = owner?.delta.operations[provenance.operationIndex];
+    const op = owner && original && read(owner.ref, original);
+    if (!exports || !owner || op?.kind !== "add-metadata-set") {
+      compatible = false;
+      continue;
+    }
+    const local = prior.flatMap((p) => {
+      const inherited = exports.get(key)?.get(p.owner)?.get(p.index);
+      if (!inherited) return [];
+      const relocated = read(p.owner.ref, inherited);
+      return relocated.kind === "add-metadata-set" ? [relocated.metadataSet] : [];
+    });
+    const expected = local.length
+      ? { subjects: local.flatMap((set) => set.subjects) }
+      : (prior[0]?.authored ?? op.metadataSet);
+    compatible &&= sameMetadataSubjects(expected, op.metadataSet);
+    prior.push({ owner, index: provenance.operationIndex, authored: op.metadataSet });
+  }
+  const kept = new Set(active.flatMap(({ value }) => value.subjects.map(metadataSubjectKey)));
+  const subjects = [
+    ...new Map(
+      prior.flatMap(({ authored }) =>
+        authored.subjects
+          .filter((s) => kept.has(metadataSubjectKey(s)))
+          .map((s) => [metadataSubjectKey(s), s] as const),
+      ),
+    ).values(),
+  ];
+  return { subjects, compatible };
+}
+
+function selectedNotebookAliases(
+  scope: NotebookAliasScope,
+  terminal: ExactPatchRef,
+  revisions: ReadonlyMap<string, PatchRevision>,
+  path: Export | undefined,
+  exports: ReadonlyMap<string, Export> | undefined,
+  readStructure: (op: SemanticOperation) => SemanticOperation,
+): NotebookAliases {
+  const own = revisions.get(exactPatchRefKey(terminal));
+  if (!own) return scope;
+  const ownOps = path ? (path.get(own)?.values() ?? []) : own.delta.operations.filter(Boolean);
+  const candidates = metadataAliasCandidates(scope, ownOps);
+  if (!candidates.size) return scope;
+  const short = new Set(candidates.values());
+  const sets = new Map<MetadataSetId, Contribution<MetadataSet>[]>();
+  const blocked = new Set<MetadataSetId>();
+  const read: ReadOperation = (ref, op) => (sameExactPatchRef(ref, terminal) ? op : readStructure(op));
+  for (const revision of revisions.values()) {
+    const isOwn = revision === own;
+    const ops = path ? (path.get(revision) ?? []) : revision.delta.operations;
+    for (const [operationIndex, op] of ops.entries()) {
+      if (!path && !Object.hasOwn(revision.delta.operations, operationIndex)) continue;
+      if (op.kind !== "add-metadata-set") continue;
+      const id = op.metadataSet.id;
+      if (!isOwn && short.has(id)) blocked.add(id);
+      if (!(isOwn ? short.has(id) : candidates.has(id))) continue;
+      const relocated = read(revision.ref, op);
+      if (relocated.kind !== "add-metadata-set") continue;
+      const group = sets.get(id) ?? [];
+      group.push({ value: relocated.metadataSet, provenance: { patch: revision.ref, operationIndex } });
+      sets.set(id, group);
+    }
+  }
+  const metadataSets = new Map<MetadataSetId, MetadataSetId>();
+  const merged = new Map<MetadataSetId, Contribution<MetadataSet>[]>();
+  const order = new Map(Array.from(revisions.keys(), (key, index) => [key, index]));
+  for (const [qualified, relative] of candidates) {
+    const base = sets.get(qualified),
+      own = sets.get(relative);
+    if (blocked.has(relative) || !base || !own) continue;
+    const group = [...(merged.get(relative) ?? []), ...base].sort(
+      (a, b) =>
+        (order.get(exactPatchRefKey(a.provenance.patch)) ?? 0) -
+          (order.get(exactPatchRefKey(b.provenance.patch)) ?? 0) ||
+        a.provenance.operationIndex - b.provenance.operationIndex,
+    );
+    if (mergeAttachments([...group, ...own], revisions, exports, read).compatible) {
+      merged.set(relative, group);
+      metadataSets.set(qualified, relative);
+    }
+  }
+  return { nodes: scope.nodes, edges: scope.edges, metadataSets };
+}
+
 export function resolveOrdered(
   terminal: ExactPatchRef,
   ordered: ReturnType<typeof orderRevisions>,
@@ -958,11 +1073,11 @@ export function resolveOrdered(
   selection?: PatchSelection,
   path?: Export,
   exports?: ReadonlyMap<string, Export>,
-  aliases = NO_NODE_ALIASES,
+  scope: NotebookAliasScope = NO_NOTEBOOK_ALIASES,
   inspect?: ResolutionInspection,
   operationCount?: ResolutionPlanHooks["operationCount"],
   overlay?: {
-    masks?: ExactContributionMask[];
+    masks?: ExactContributionMask[] | ((aliases: NotebookAliases) => ExactContributionMask[]);
     discoveryOwns?(name: string, source: ContributionProvenance): boolean | undefined;
   },
   inspectMetadataSet?: ResolutionPlanHooks["inspectMetadataSet"],
@@ -981,17 +1096,35 @@ export function resolveOrdered(
     operationCount,
   };
 
-  for (const mask of overlay?.masks ?? []) {
+  const readNode = (id: NodeId) => relativeNodeId(scope.nodes, id);
+  const readEdge = (id: EdgeId) => relativeNodeId(scope.edges, id);
+  const readStructure = (op: SemanticOperation) => relocateOperation(op, readNode, { edge: readEdge });
+  const aliases =
+    scope.metadataNamespaces?.length || scope.metadataSets.size
+      ? selectedNotebookAliases(
+          scope,
+          terminal,
+          new Map(orderedRevisions.map((r) => [exactPatchRefKey(r.ref), r])),
+          path,
+          exports,
+          readStructure,
+        )
+      : scope;
+  const masks = typeof overlay?.masks === "function" ? overlay.masks(aliases) : overlay?.masks;
+  for (const mask of masks ?? []) {
     if (mask.property === undefined) collection.masked.add(contributionKey(mask.source, mask.operationIndex));
     else collection.maskedProperties.add(maskedPropertyKey(mask.source, mask.operationIndex, mask.property));
   }
-  const readNode = (id: NodeId) => relativeNodeId(aliases, id);
+  const relative = aliases.nodes.size || aliases.edges.size || aliases.metadataSets.size;
+  const metadata = (id: MetadataSetId) => relativeNodeId(aliases.metadataSets, id);
   const read = (owner: ExactPatchRef, op: SemanticOperation) =>
-    aliases.size && !sameExactPatchRef(owner, terminal) ? relocateOperation(op, readNode) : op;
+    relative && !sameExactPatchRef(owner, terminal)
+      ? relocateOperation(op, readNode, { edge: readEdge, metadata })
+      : op;
 
   for (const revision of orderedRevisions) {
     const own = sameExactPatchRef(revision.ref, terminal);
-    const maskAliases = own ? aliases : NO_NODE_ALIASES;
+    const maskAliases = own ? aliases : NO_NOTEBOOK_ALIASES;
     inspect?.revision(revision, exports?.get(exactPatchRefKey(revision.ref)));
     validateMetadataProperties(revision.metadata.properties);
     revision.delta.operations.forEach((operation) => {
@@ -1105,61 +1238,13 @@ export function resolveOrdered(
     const first = active[0];
     const last = active.at(-1);
     if (first === undefined || last === undefined) continue;
-    let reached = last.value.subjects;
-    if (active.some(({ value }) => !sameMetadataSubjects(first.value, value))) {
-      // An overlay inherits the attachment it saw on its own path. Another adoption can
-      // widen that same set without moving it or invalidating the overlay's properties.
-      const prior: { owner: PatchRevision; index: number; authored: MetadataSet }[] = [];
-      for (const { provenance } of active) {
-        const key = exactPatchRefKey(provenance.patch);
-        const owner = collection.appliedRevisions.get(key);
-        const original = owner?.delta.operations[provenance.operationIndex];
-        const op = owner && original && read(owner.ref, original);
-        const local = prior.flatMap((p) => {
-          const inherited = exports?.get(key)?.get(p.owner)?.get(p.index);
-          if (inherited?.kind !== "add-metadata-set") return [];
-          const relocated = read(p.owner.ref, inherited);
-          return relocated.kind === "add-metadata-set" ? [relocated.metadataSet] : [];
-        });
-        const valid =
-          owner &&
-          op?.kind === "add-metadata-set" &&
-          exports &&
-          (local.length
-            ? sameMetadataSubjects(
-                {
-                  subjects: [
-                    ...new Map(
-                      local.flatMap((s) => s.subjects.map((v) => [metadataSubjectKey(v), v] as const)),
-                    ).values(),
-                  ],
-                },
-                op.metadataSet,
-              )
-            : sameMetadataSubjects(prior[0]?.authored ?? op.metadataSet, op.metadataSet));
-        if (!valid)
-          refuse(
-            "metadataSets",
-            id,
-            new PatchCompileError(
-              "incompatible-contribution",
-              `metadata set '${id}' cannot change attachment subjects`,
-            ),
-          );
-        if (owner && op?.kind === "add-metadata-set")
-          prior.push({ owner, index: provenance.operationIndex, authored: op.metadataSet });
-      }
-      const kept = new Set(active.flatMap(({ value }) => value.subjects.map(metadataSubjectKey)));
-      reached = [
-        ...new Map(
-          prior.flatMap(({ authored }) =>
-            authored.subjects
-              .filter((s) => kept.has(metadataSubjectKey(s)))
-              .map((s) => [metadataSubjectKey(s), s] as const),
-          ),
-        ).values(),
-      ];
-    }
+    const { subjects: reached, compatible } = mergeAttachments(active, collection.appliedRevisions, exports, read);
+    if (!compatible)
+      refuse(
+        "metadataSets",
+        id,
+        new PatchCompileError("incompatible-contribution", `metadata set '${id}' cannot change attachment subjects`),
+      );
     const subjects = reached.filter(
       (subject) =>
         !(subject.kind === "node" && removedNodes.has(subject.id)) &&
@@ -1197,12 +1282,13 @@ export function resolveOrdered(
           );
         // A take can narrow away the Node that marks this published copy as the Notebook's own.
         const original =
-          aliases.size && !own
+          aliases.nodes.size && !own
             ? collection.appliedRevisions.get(exactPatchRefKey(provenance.patch))?.delta.operations[
                 provenance.operationIndex
               ]
             : undefined;
-        ownPublished &&= original?.kind === "add-material" && original.material.about.some((id) => aliases.has(id));
+        ownPublished &&=
+          original?.kind === "add-material" && original.material.about.some((id) => aliases.nodes.has(id));
         current = material;
         chain.push(provenance);
       } else if (value.kind === "edit-material") {
@@ -1352,7 +1438,9 @@ export function resolveOrdered(
   const patchMetadata: Record<PatchId, PatchMetadata> = {};
   for (const { ref, metadata } of orderedRevisions)
     patchMetadata[ref.identity] =
-      aliases.size && !sameExactPatchRef(ref, terminal) ? relocateMissionSuggestions(metadata, readNode) : metadata;
+      aliases.nodes.size && !sameExactPatchRef(ref, terminal)
+        ? relocateMissionSuggestions(metadata, readNode)
+        : metadata;
   const graph: ResolvedGraph = {
     terminal,
     patchOrder: orderedRevisions.map((revision) => revision.ref),
@@ -1377,5 +1465,5 @@ export function resolveOrdered(
       metadataProperties: [...metadataPropertyProvenance],
     },
   };
-  return { graph, staleMasks };
+  return { graph, staleMasks, ...(relative && { aliases }) };
 }

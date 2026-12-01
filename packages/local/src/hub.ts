@@ -446,7 +446,7 @@ export function connectHub(
             : ".";
           throw new Error("Cannot adopt Hub release: " + error.message + signIn, { cause: error });
         });
-      const node = (id: NodeId) => relativeNodeId(candidate.selection.aliases ?? NO_NODE_ALIASES, id);
+      const node = (id: NodeId) => relativeNodeId(candidate.selection.aliases?.nodes ?? NO_NODE_ALIASES, id);
       const existing = new Set<string>();
       for (const entry of candidate.log) {
         if (!isMissionRevision(entry)) continue;

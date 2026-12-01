@@ -421,7 +421,7 @@ export class LearningHost<S> {
     for (const target of mission.targets) {
       if (!view.graph.nodes.some(({ id }) => id === target.node)) throw new Error("Mission target is not in the graph");
       const source = await this.runtime.readPatch(target.provenance, view.profile);
-      const aliases = view.profile.selection.aliases ?? NO_NODE_ALIASES;
+      const aliases = view.profile.selection.aliases?.nodes ?? NO_NODE_ALIASES;
       if (!source.graph.nodes.some(({ id }) => relativeNodeId(aliases, id) === target.node))
         throw new Error("Invalid Mission target provenance");
     }

@@ -22,7 +22,7 @@ import {
   type SparseResolutionOptions,
   type SparseResolution,
 } from "./sparse.js";
-import { NO_NODE_ALIASES, notebookBaseSelection, type NodeAliases, type PatchSelection } from "./node-aliases.js";
+import { notebookBaseSelection, type NotebookAliasInput, type PatchSelection } from "./node-aliases.js";
 
 export interface SparseBundleOptions extends SparseResolutionOptions {
   readonly completeTerminal?: boolean;
@@ -198,10 +198,7 @@ export async function resolveSparseBundle(bundle: SparsePatchBundle, options?: S
   return (await verifySparseBundle(bundle, options)).graph;
 }
 
-export function sparseNotebookSelection(
-  manifest: PatchManifest,
-  aliases: NodeAliases = NO_NODE_ALIASES,
-): PatchSelection {
+export function sparseNotebookSelection(manifest: PatchManifest, aliases?: NotebookAliasInput): PatchSelection {
   return notebookBaseSelection(manifest.bases, aliases);
 }
 

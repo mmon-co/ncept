@@ -7,7 +7,7 @@ import {
   deriveBaseResolution,
   effectiveNotebookBases,
   notebookBaseSelection,
-  type NodeAliases,
+  type NotebookAliasInput,
   exactPatchRefKey,
   materialKey,
   notebookReplayRequest,
@@ -226,7 +226,7 @@ async function compareWithheld(
   store: SparsePatchStore,
   bases: readonly BaseRef[],
   whole: readonly BaseRef[],
-  aliases?: NodeAliases,
+  aliases?: NotebookAliasInput,
 ) {
   const partial = bases.filter((b) => !whole.includes(b));
   for (let mask = 0; mask < 2 ** whole.length - 1; mask++) {

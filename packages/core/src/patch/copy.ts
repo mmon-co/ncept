@@ -22,7 +22,7 @@ import {
   type SemanticOperation,
 } from "./model.js";
 
-import { NO_NODE_ALIASES, storedNodeLookup, type NodeAliases } from "./node-aliases.js";
+import { notebookAliasScope, storedIdLookup, type NotebookAliasInput, type NotebookAliases } from "./node-aliases.js";
 
 export type PatchInstanceId = `instance-${string}`;
 export interface PatchCopy {
@@ -80,8 +80,12 @@ export function namespaceCapture(graph: ResolvedGraph, delta: SemanticDelta, ins
 
 const identity = <T>(value: T) => value;
 
-/** Translate only the explicit Node operands of a take; tag names have their own scope. */
-export function relocateBaseTake(take: BaseTake, node: (id: NodeId) => NodeId): BaseTake {
+/** Translate the explicit structure operands of a take; tag and set names stay authored. */
+export function relocateBaseTake(
+  take: BaseTake,
+  node: (id: NodeId) => NodeId,
+  edge?: (id: EdgeId) => EdgeId,
+): BaseTake {
   function query(term: BaseQuery): BaseQuery {
     if ("nodes" in term) return { nodes: term.nodes.map(node) };
     if ("cone" in term) return { cone: { targets: term.cone.targets.map(node) } };
@@ -101,31 +105,37 @@ export function relocateBaseTake(take: BaseTake, node: (id: NodeId) => NodeId): 
     return term;
   }
   if (take === "needed") return take;
-  if (take.kind === "only") return { ...take, nodes: take.nodes.map(node) };
+  if (take.kind === "only")
+    return { ...take, nodes: take.nodes.map(node), ...(edge && take.edges && { edges: take.edges.map(edge) }) };
   return take.include === undefined ? take : { ...take, include: query(take.include) };
 }
 
 /** Base exports select in stored IDs before the reading applies aliases. */
-export function notebookTakeOperands(aliases: NodeAliases) {
-  const node = storedNodeLookup(aliases);
-  const mask = (mask: ExactContributionMask): ExactContributionMask =>
-    aliases.size && mask.entity.kind === "node"
-      ? { ...mask, entity: { ...mask.entity, id: node(mask.entity.id) } }
-      : mask;
+export function notebookTakeOperands({ nodes, edges }: NotebookAliases) {
+  const node = storedIdLookup(nodes),
+    edge = storedIdLookup(edges);
+  const relative = nodes.size || edges.size;
+  const mask = (mask: ExactContributionMask): ExactContributionMask => {
+    const entity = mask.entity;
+    if (entity.kind === "node" && nodes.size) return { ...mask, entity: { ...entity, id: node(entity.id) } };
+    if (entity.kind === "edge" && edges.size) return { ...mask, entity: { ...entity, id: edge(entity.id) } };
+    return mask;
+  };
   return {
     mask,
-    take: (take: BaseTake) => (aliases.size ? relocateBaseTake(take, node) : take),
+    take: (take: BaseTake) => (relative ? relocateBaseTake(take, node, edge) : take),
     demand: (operations: readonly SemanticOperation[]) =>
-      aliases.size
+      relative
         ? operations.map((op) =>
-            op.kind === "mask-contribution" ? { ...op, mask: mask(op.mask) } : relocateOperation(op, node),
+            op.kind === "mask-contribution" ? { ...op, mask: mask(op.mask) } : relocateOperation(op, node, { edge }),
           )
         : operations,
   };
 }
 
-export function effectiveNotebookBases(bases: readonly BaseRef[], aliases = NO_NODE_ALIASES): readonly BaseRef[] {
-  if (!aliases.size) return bases;
+export function effectiveNotebookBases(bases: readonly BaseRef[], input?: NotebookAliasInput): readonly BaseRef[] {
+  const aliases = notebookAliasScope(input);
+  if (!aliases.nodes.size && !aliases.edges.size) return bases;
   const { take } = notebookTakeOperands(aliases);
   return bases.map((base) => {
     const effective = base.take === undefined ? undefined : take(base.take);

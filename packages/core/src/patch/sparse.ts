@@ -31,7 +31,7 @@ import {
   type ContributionProvenance,
 } from "./model.js";
 import { sameMetadataSubjects, validateMetadataProperties } from "./metadata.js";
-import type { PatchSelection } from "./node-aliases.js";
+import type { NotebookAliases, PatchSelection } from "./node-aliases.js";
 import { orderRevisions, resolveBundleUncached, type VariantResolution, type ResolutionInspection } from "./resolve.js";
 
 export interface SparsePatchStore {
@@ -78,6 +78,7 @@ export interface SparseResolutionOptions {
 }
 export interface SparseResolution {
   readonly graph: ResolvedGraph;
+  readonly aliases?: NotebookAliases;
   readonly staleMasks: readonly ExactContributionMask[];
   readonly authoredTags: ReadonlySet<string>;
   readonly reachedManifests: ReadonlySet<Digest>;
@@ -753,6 +754,16 @@ async function resolve(
             final = { path, replay, hydrate };
             // Derivation needs all selected Material bodies, even when the projection refuses.
             if (options.inspectContributions) throw pause;
+            const aliases = options.selection?.aliases;
+            const own = revisions.get(exactPatchRefKey(terminal));
+            if (own?.groups.size && (aliases?.metadataNamespaces?.length || aliases?.metadataSets.size)) {
+              // Resolve alias blockers from the selected contributions, including masked ones.
+              // Only open pages with a projected operation on this path.
+              for (const [revision, ops] of path)
+                for (const [operationIndex, op] of ops)
+                  if (op.kind === "add-metadata-set") observe([{ patch: revision.ref, operationIndex }]);
+              if (pending.size) throw pause;
+            }
           },
           demand(rev) {
             return references((source.get(rev) ?? invalid("missing revision")).m, rev.delta.operations.filter(Boolean));
