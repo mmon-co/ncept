@@ -1,5 +1,5 @@
 import { canonicalJson, type ContentDigest as Digest } from "../digest.js";
-import { PatchCompileError } from "./errors.js";
+import { PatchCompileError, SparsePatchStoreError } from "./errors.js";
 import {
   packedPatchReader,
   patchDirectoryKeyHash,
@@ -294,7 +294,7 @@ async function readResolution(
   try {
     return await resolve(terminal, store, options, overrides, project);
   } catch (error) {
-    if (error instanceof PatchCompileError) throw error;
+    if (error instanceof PatchCompileError || error instanceof SparsePatchStoreError) throw error;
     throw new PatchCompileError("invalid-bundle", String(error));
   }
 }
