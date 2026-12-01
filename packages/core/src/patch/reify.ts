@@ -16,7 +16,7 @@ import { CAPABILITY_PROPERTIES } from "./capabilities.js";
 import {
   NO_NODE_ALIASES,
   NO_NOTEBOOK_ALIASES,
-  publisherNamespaces,
+  publisherQualifiers,
   relativeNodeId,
   storedIdLookup,
   notebookAliasScope,
@@ -566,14 +566,8 @@ export function relocateReifiedEntities(
   aliases = NO_NOTEBOOK_ALIASES,
 ): PatchContent {
   if (namespace === undefined) return relocateReified(content, (id) => id, aliases);
-  const { edge, metadataSet } = publisherNamespaces(namespace);
-  return relocateReified(
-    content,
-    (id) => (id.startsWith(namespace) ? id : `${namespace}${id.slice("node-".length)}`),
-    aliases,
-    (id) => (id.startsWith(edge) ? id : `${edge}${id.slice("edge-".length)}`),
-    (id) => (id.startsWith(metadataSet) ? id : `${metadataSet}${id.slice("metadata-".length)}`),
-  );
+  const { node, edge, metadataSet } = publisherQualifiers(namespace);
+  return relocateReified(content, node, aliases, edge, metadataSet);
 }
 
 function relocateReified(

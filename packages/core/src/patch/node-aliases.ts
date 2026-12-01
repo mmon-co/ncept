@@ -26,6 +26,18 @@ export function publisherNamespaces(namespace: NodeNamespace): {
   return { edge: `edge-${key}-`, metadataSet: `metadata-${key}-` };
 }
 
+/** Place IDs in a publisher's namespaces. Idempotent: an ID already there stays. */
+export function publisherQualifiers(namespace: NodeNamespace) {
+  const { edge, metadataSet } = publisherNamespaces(namespace);
+  // Each kind's prefix (`node-`, `edge-`, `metadata-`) ends at an ID's first hyphen.
+  const rest = (id: string) => id.slice(id.indexOf("-") + 1);
+  return {
+    node: (id: NodeId): NodeId => (id.startsWith(namespace) ? id : `${namespace}${rest(id)}`),
+    edge: (id: EdgeId): EdgeId => (id.startsWith(edge) ? id : `${edge}${rest(id)}`),
+    metadataSet: (id: MetadataSetId): MetadataSetId => (id.startsWith(metadataSet) ? id : `${metadataSet}${rest(id)}`),
+  };
+}
+
 /**
  * How a principal's own published Nodes read inside one of its Notebooks. Capture names a
  * Notebook's Node `node-x` from outside as `<namespace>x`; inside that principal's Notebook the
