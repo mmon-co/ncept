@@ -497,14 +497,16 @@ export const defaultInstrumentTools = [
   }),
   nodeTool(
     "items",
-    "Patch Materials whose about includes this Node, with content references, inline text bodies when available, and contribution provenance.",
-    (ctx, node) =>
-      ctx.graph.materials
+    "Materials whose about includes this Node, with provenance and content references or inline text when available.",
+    (ctx, node) => [
+      ...ctx.graph.materials
         .filter((material) => material.about.includes(node))
         .map((material) => ({
           material,
           provenance: provenanceOf(ctx.graph.provenance.materials, materialKey(material)) ?? [],
         })),
+      ...(ctx.authoredMaterials ?? []).filter(({ material }) => material.about.includes(node)),
+    ],
   ),
   nodeTool("memory", "Opaque Node memory tail or summary with original Record citations.", (ctx, node) => {
     const memory = ctx.state.memories[node] ?? emptyNodeMemory(node);
