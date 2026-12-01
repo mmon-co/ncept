@@ -17,11 +17,13 @@ export interface ResolutionCase {
   readonly options: SparseResolutionOptions;
 }
 
-/** Set identity is pinned to the selected versions, with the original terminal's takes. */
-export function baseSetOf({ bases, options }: ResolutionCase): BaseSet {
-  return {
-    bases: bases.map((base) => ({ ...base, digest: options.selection?.get(base.identity)?.digest ?? base.digest })),
-  };
+export function selectedBasesOf({ bases, options }: ResolutionCase): readonly BaseRef[] {
+  return bases.map((base) => ({ ...base, digest: options.selection?.get(base.identity)?.digest ?? base.digest }));
+}
+
+export async function baseSetOf(input: ResolutionCase): Promise<BaseSet> {
+  const { effectiveNotebookBases } = await import("../../src/patch");
+  return { bases: effectiveNotebookBases(selectedBasesOf(input), input.options.selection?.aliases) };
 }
 
 const dense = new Map<ClosedPatchBundle, SparseResolutionOptions[]>();

@@ -95,12 +95,12 @@ export function declaredNodeIds(operations: Iterable<SemanticOperation>) {
 
 /** Include masked declarations, but only from revisions selected in this Notebook. */
 export async function notebookBaseNodeIds(
-  terminal: ExactPatchRef,
+  terminal: ExactPatchRef | undefined,
   bases: readonly ExactPatchRef[],
   read: (ref: ExactPatchRef) => Promise<{ nodes: readonly NodeId[]; bases: readonly ExactPatchRef[] }>,
 ) {
   const selected = new Map(bases.map((base) => [base.identity, base]));
-  const seen = new Set([exactPatchRefKey(terminal)]);
+  const seen = new Set(terminal && [exactPatchRefKey(terminal)]);
   const declared = new Set<NodeId>();
   async function visit(ref: ExactPatchRef) {
     const key = exactPatchRefKey(ref);

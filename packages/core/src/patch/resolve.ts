@@ -1,10 +1,9 @@
 import { satisfiesVersionRange } from "../version_range.js";
 import { maskSensitiveQuery, takeBase } from "./select.js";
-import { relocateOperation, relocateOperations, relocateBaseTake } from "./copy.js";
+import { notebookTakeOperands, relocateOperation } from "./copy.js";
 import { relocateMissionSuggestions } from "./missions.js";
 import {
   NO_NODE_ALIASES,
-  storedNodeLookup,
   notebookBaseSelection,
   relativeNodeId,
   type NodeAliases,
@@ -832,7 +831,7 @@ export function resolveBundleUncached(
   const ordered = orderRevisions(bundle, roots, selection);
   const exports = new Map<string, Export>();
   const aliases = selection?.aliases ?? NO_NODE_ALIASES;
-  const storedNode = storedNodeLookup(aliases);
+  const operands = notebookTakeOperands(aliases);
   const resolve = (terminal: ExactPatchRef, path?: Export, names = aliases, inspect?: ResolutionInspection) =>
     resolveOrdered(
       terminal,
@@ -875,8 +874,8 @@ export function resolveBundleUncached(
   ) => {
     const references = demand(ops, names);
     // Narrow paths in authored names. Only the Notebook's own take and demand speak relative IDs.
-    const storedTake = names.size ? relocateBaseTake(take, storedNode) : take;
-    const storedReferences = names.size ? relocateOperations({ operations: references }, storedNode) : references;
+    const storedTake = names.size ? operands.take(take) : take;
+    const storedReferences = names.size ? operands.demand(references) : references;
     hooks?.beforeTake?.(graph, storedTake, storedReferences);
     return narrowExport(source, takeBase(graph, storedTake, storedReferences));
   };

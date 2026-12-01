@@ -48,8 +48,8 @@ import {
 } from "./model.js";
 import { applyTakes } from "./notebook-demand.js";
 import type { Export } from "./base-export.js";
-import { notebookBaseSelection, NO_NODE_ALIASES, storedNodeLookup, type NodeAliases } from "./node-aliases.js";
-import { relocateOperation } from "./copy.js";
+import { notebookBaseSelection, NO_NODE_ALIASES, type NodeAliases } from "./node-aliases.js";
+import { notebookTakeOperands } from "./copy.js";
 export type { PreparedBasePath } from "./sparse.js";
 
 type EntityId<K extends BaseEntityKind> = ResolvedGraph[K][number] extends { id: infer I extends string } ? I : string;
@@ -242,8 +242,8 @@ async function resolvePartialBases(
           for (const { kind, id } of prepared?.reorderedRows ?? []) await row(kind, id, true);
           for (const key of state.cycleRegion) await row("materials", key, true);
           await touchAliases(base, touch, aliases);
-          const ops = rootDemand ?? own.delta.operations;
-          if (state.takes?.length)
+          if (state.takes?.length) {
+            const ops = notebookTakeOperands(aliases).demand(rootDemand ?? own.delta.operations);
             await applyTakes(
               base,
               state.takes,
@@ -253,6 +253,7 @@ async function resolvePartialBases(
                 : ops.flatMap((op) => (op.kind === "mask-contribution" ? [op.mask] : [])),
               (kind, id) => row(kind, id, true),
             );
+          }
         }
         for (const r of rows.values()) r.own = [];
         const masked = new Set<string>(),
@@ -326,14 +327,7 @@ async function resolvePartialBases(
       ]),
   );
   const { graph } = resolution;
-  const rank = new Map(graph.patchOrder.map((p, i) => [exactPatchRefKey(p), i]));
-  const order = (p: ContributionProvenance) => (rank.get(exactPatchRefKey(p.patch)) ?? 0) * 2 ** 32 + p.operationIndex;
-  const changes = emitChanges(touch, graph, ownLabels, baseLabels, (r) =>
-    candidates(r).reduce<ContributionProvenance | undefined>(
-      (a, { provenance: p }) => (!a || order(p) < order(a) ? p : a),
-      undefined,
-    ),
-  );
+  const changes = emitChanges(touch, graph, ownLabels, baseLabels, aliases);
   return {
     terminal,
     patchOrder: graph.patchOrder,
@@ -364,7 +358,7 @@ async function resolveTouchedEntities(
           "incompatible-revision",
           "Patch " + terminal.identity + " resolves to both " + terminal.digest + " and " + repeated.digest,
         );
-  const storedNode = storedNodeLookup(aliases);
+  const operands = notebookTakeOperands(aliases);
   const operations = own.delta.operations;
   if (!rootDemand) validateMetadataProperties(own.metadata.properties);
   for (const op of operations)
@@ -384,7 +378,7 @@ async function resolveTouchedEntities(
   const masks: ExactContributionMask[] = [],
     staleMasks = [...state.staleMasks];
   for (const [i, op] of operations.entries()) {
-    const [kind, id] = operationEntity(op.kind === "mask-contribution" ? relocateOperation(op, storedNode) : op);
+    const [kind, id] = operationEntity(op.kind === "mask-contribution" ? { ...op, mask: operands.mask(op.mask) } : op);
     const r = await row(kind, id);
     if (op.kind !== "mask-contribution") {
       // Full replay checks authored dependency lists during collection, interleaved with mask checks.
@@ -428,18 +422,12 @@ async function resolveTouchedEntities(
         return value;
       },
     };
+    const demand = operands.demand(rootDemand ?? operations);
     await applyTakes(
       reader,
       state.takes,
-      aliases.size
-        ? (rootDemand ?? operations).map((op) => relocateOperation(op, storedNode))
-        : (rootDemand ?? operations),
-      rootDemand
-        ? await withheldTakeMasks(rootDemand, selected, row)
-        : masks.map((mask) => ({
-            ...mask,
-            entity: mask.entity.kind === "node" ? { ...mask.entity, id: storedNode(mask.entity.id) } : mask.entity,
-          })),
+      demand,
+      rootDemand ? await withheldTakeMasks(demand, selected, row) : masks.map(operands.mask),
       (kind, id) => row(kind, id, true),
     );
     const rank = new Map(patchOrder.map((p, i) => [p.identity, i]));
@@ -525,7 +513,7 @@ async function resolveTouchedEntities(
       },
     },
   );
-  const changes = emitChanges(touch, graph, ownLabels, baseLabels, (r) => candidates(r)[0]?.provenance);
+  const changes = emitChanges(touch, graph, ownLabels, baseLabels, aliases);
   return { terminal, patchOrder, patchMetadata, staleMasks, changes };
 }
 
@@ -695,11 +683,18 @@ function emitChanges(
   graph: ResolvedGraph,
   ownLabels: ReadonlySet<string>,
   baseLabels: ReadonlySet<string>,
-  first: (r: Row) => ContributionProvenance | undefined,
+  aliases: NodeAliases,
 ) {
   const changes: NotebookOverlayChange[] = [];
   const emitted = new Set<Row>();
   const properties = new Map(graph.provenance.metadataProperties);
+  const rank = new Map(graph.patchOrder.map((p, i) => [exactPatchRefKey(p), i]));
+  const order = (p: ContributionProvenance) => (rank.get(exactPatchRefKey(p.patch)) ?? 0) * 2 ** 32 + p.operationIndex;
+  const nodeSources = new Map<string, Row[]>();
+  for (const [qualified, relative] of aliases) {
+    const source = rows.get("nodes\0" + qualified);
+    if (source) nodeSources.set(relative, [...(nodeSources.get(relative) ?? []), source]);
+  }
   function resolved<K extends BaseEntityKind, I extends string, V>(
     kind: K,
     values: readonly V[],
@@ -711,7 +706,15 @@ function emitChanges(
         r = rows.get(kind + "\0" + id);
       if (!r || !changed.has(r)) return [];
       emitted.add(r);
-      return [{ kind, id, value, firstContribution: first(r), chain: chains.get(id) }];
+      // A relative row inherits the insertion order of its first contribution, masked or not.
+      const sources = kind === "nodes" ? (nodeSources.get(id) ?? []) : [];
+      const firstContribution = [r, ...sources]
+        .flatMap(candidates)
+        .reduce<ContributionProvenance | undefined>(
+          (a, { provenance: p }) => (!a || order(p) < order(a) ? p : a),
+          undefined,
+        );
+      return [{ kind, id, value, firstContribution, chain: chains.get(id) }];
     });
   }
   changes.push(

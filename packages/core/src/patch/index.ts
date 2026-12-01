@@ -44,6 +44,7 @@ export {
   relocateOperations,
   relocateOperation,
   relocateBaseTake,
+  effectiveNotebookBases,
   unscopedCopyTagName,
   type PatchCopy,
   type PatchInstanceId,

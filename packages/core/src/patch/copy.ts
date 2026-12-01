@@ -9,9 +9,11 @@ import { relocateReferenceMeta } from "./references.js";
 import {
   materialKey,
   type BaseQuery,
+  type BaseRef,
   type BaseTake,
   type EdgeId,
   type EntityMapping,
+  type ExactContributionMask,
   type MetadataSetId,
   type NodeId,
   type ReifiedEntityMapping,
@@ -19,6 +21,8 @@ import {
   type SemanticDelta,
   type SemanticOperation,
 } from "./model.js";
+
+import { NO_NODE_ALIASES, storedNodeLookup, type NodeAliases } from "./node-aliases.js";
 
 export type PatchInstanceId = `instance-${string}`;
 export interface PatchCopy {
@@ -99,6 +103,34 @@ export function relocateBaseTake(take: BaseTake, node: (id: NodeId) => NodeId): 
   if (take === "needed") return take;
   if (take.kind === "only") return { ...take, nodes: take.nodes.map(node) };
   return take.include === undefined ? take : { ...take, include: query(take.include) };
+}
+
+/** Base exports select in stored IDs before the reading applies aliases. */
+export function notebookTakeOperands(aliases: NodeAliases) {
+  const node = storedNodeLookup(aliases);
+  const mask = (mask: ExactContributionMask): ExactContributionMask =>
+    aliases.size && mask.entity.kind === "node"
+      ? { ...mask, entity: { ...mask.entity, id: node(mask.entity.id) } }
+      : mask;
+  return {
+    mask,
+    take: (take: BaseTake) => (aliases.size ? relocateBaseTake(take, node) : take),
+    demand: (operations: readonly SemanticOperation[]) =>
+      aliases.size
+        ? operations.map((op) =>
+            op.kind === "mask-contribution" ? { ...op, mask: mask(op.mask) } : relocateOperation(op, node),
+          )
+        : operations,
+  };
+}
+
+export function effectiveNotebookBases(bases: readonly BaseRef[], aliases = NO_NODE_ALIASES): readonly BaseRef[] {
+  if (!aliases.size) return bases;
+  const { take } = notebookTakeOperands(aliases);
+  return bases.map((base) => {
+    const effective = base.take === undefined ? undefined : take(base.take);
+    return effective === base.take ? base : { ...base, take: effective };
+  });
 }
 
 /** Reuse the typed reference rewrite for an instance copy or a Node-only capture relocation. */

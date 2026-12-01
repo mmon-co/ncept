@@ -5,6 +5,9 @@ import {
   manifestDigest,
   type SparsePatchStore,
   deriveBaseResolution,
+  effectiveNotebookBases,
+  notebookBaseSelection,
+  type NodeAliases,
   exactPatchRefKey,
   materialKey,
   notebookReplayRequest,
@@ -25,7 +28,7 @@ import {
   type PatchRevision,
   type ResolvedGraph,
 } from "../../src/patch";
-import { baseSetOf, harvestedResolutionCases, type ResolutionCase } from "./resolution-oracle-cases";
+import { baseSetOf, harvestedResolutionCases, selectedBasesOf, type ResolutionCase } from "./resolution-oracle-cases";
 
 async function verdict<T>(fn: () => T | Promise<T>) {
   try {
@@ -37,15 +40,16 @@ async function verdict<T>(fn: () => T | Promise<T>) {
 }
 async function compare(input: ResolutionCase) {
   let { terminal, store } = input;
-  const set = baseSetOf(input);
-  if (input.authoredTerminal || set.bases.some((b, i) => b.digest !== input.bases[i]?.digest)) {
+  const set = await baseSetOf(input);
+  const selected = selectedBasesOf(input);
+  if (input.authoredTerminal || selected.some((b, i) => b.digest !== input.bases[i]?.digest)) {
     let content = input.authoredTerminal;
     if (!content) {
       const manifest = await store.getManifest(terminal.digest);
       if (!manifest) return "missing terminal";
       content = await unpackPatchContentAsync(manifest, (d) => store.getChunk(d, terminal.digest));
     }
-    const packed = packPatchContent({ ...content, bases: set.bases });
+    const packed = packPatchContent({ ...content, bases: selected });
     terminal = { identity: terminal.identity, digest: manifestDigest(packed.manifest) };
     const source: SparsePatchStore = {
       getManifest: async (d) => (d === terminal.digest ? packed.manifest : input.store.getManifest(d)),
@@ -55,7 +59,8 @@ async function compare(input: ResolutionCase) {
   }
   const manifest = await store.getManifest(terminal.digest);
   if (!manifest) return "missing terminal";
-  const selection = sparseNotebookSelection(manifest),
+  const aliases = input.options.selection?.aliases;
+  const selection = sparseNotebookSelection(manifest, aliases),
     revisions = new Map<string, PatchRevision>();
   const missing = Symbol();
   async function visit(ref: ExactPatchRef) {
@@ -81,14 +86,14 @@ async function compare(input: ResolutionCase) {
       return comparePartial(terminal, store, manifest.bases, selection);
     throw e;
   }
-  await compareWithheld(terminal, store, manifest.bases, manifest.bases);
+  await compareWithheld(terminal, store, manifest.bases, manifest.bases, aliases);
   const { ref, packed } = baseSetTerminal(set);
   const baseRevisions = [...revisions.values()].filter((r) => exactPatchRefKey(r.ref) !== exactPatchRefKey(terminal));
   const baseExpected = await verdict(() =>
     resolvePatchBundle(
       { terminal: ref, revisions: [...baseRevisions, { ref, ...unpackBase() }] },
       undefined,
-      selection,
+      sparseNotebookSelection(packed.manifest),
     ),
   );
   function unpackBase() {
@@ -102,7 +107,9 @@ async function compare(input: ResolutionCase) {
   const pages = new Map(stored.value.pages),
     reader = { summary: stored.value.summary, page: async (i: string) => pages.get(i) };
   const state = await readBaseResolutionState(reader);
-  const actual = await verdict(() => resolveNotebookOverlay(terminal, store, reader));
+  const actual = await verdict(() =>
+    resolveNotebookOverlay(terminal, store, reader, undefined, undefined, undefined, undefined, aliases),
+  );
   expect(state.firstError?.code).toBe(baseExpected.error?.code);
   const expected = await verdict(() =>
     resolvePatchBundle({ terminal, revisions: [...revisions.values()] }, undefined, selection),
@@ -177,8 +184,9 @@ async function comparePartial(
   const held: BaseRef[] = [];
   for (const b of bases) if (await complete(b)) held.push(b);
   if (held.length === bases.length || !(await unpacks(terminal))) return "partial terminal";
-  await compareWithheld(terminal, store, bases, held);
-  const set = { bases: held };
+  const aliases = selection.aliases;
+  await compareWithheld(terminal, store, bases, held, aliases);
+  const set = { bases: effectiveNotebookBases(held, aliases) };
   const stored = await verdict(() => deriveBaseResolution(set, store));
   if (stored.error) return "partial: base derivation refused";
   const pages = new Map(stored.value.pages),
@@ -186,7 +194,16 @@ async function comparePartial(
   const actual = await verdict(async () => {
     const request = await notebookReplayRequest(terminal, store, reader);
     const prepared = request && (await prepareNotebookReplay(set, request, store));
-    const overlay = await resolveNotebookOverlay(terminal, store, reader, prepared);
+    const overlay = await resolveNotebookOverlay(
+      terminal,
+      store,
+      reader,
+      prepared,
+      undefined,
+      undefined,
+      undefined,
+      aliases,
+    );
     return { graph: await readOverlaidGraph(reader, overlay), staleMasks: overlay.staleMasks };
   });
   const expected = await verdict(async () => {
@@ -209,11 +226,13 @@ async function compareWithheld(
   store: SparsePatchStore,
   bases: readonly BaseRef[],
   whole: readonly BaseRef[],
+  aliases?: NodeAliases,
 ) {
   const partial = bases.filter((b) => !whole.includes(b));
   for (let mask = 0; mask < 2 ** whole.length - 1; mask++) {
-    const set = { bases: whole.filter((_, i) => Math.floor(mask / 2 ** i) % 2 !== 0) };
-    const available = bases.filter((b) => set.bases.includes(b) || partial.includes(b));
+    const held = whole.filter((_, i) => Math.floor(mask / 2 ** i) % 2 !== 0);
+    const set = { bases: effectiveNotebookBases(held, aliases) };
+    const available = bases.filter((b) => held.includes(b) || partial.includes(b));
     const expected = await verdict(() =>
       resolveAvailableSparsePatchGraph(
         terminal,
@@ -221,7 +240,9 @@ async function compareWithheld(
         available.map((ref) => ({ terminal: ref, store })),
         [],
         {
-          selection: new Map(available.map((b) => [b.identity, b])),
+          selection: aliases
+            ? notebookBaseSelection(available, aliases)
+            : new Map(available.map((b) => [b.identity, b])),
         },
       ),
     );
@@ -243,7 +264,16 @@ async function compareWithheld(
       };
       const request = await notebookReplayRequest(terminal, sparse, reader, available);
       const prepared = request && (await prepareNotebookReplay(set, request, store));
-      const overlay = await resolveWithheldNotebookOverlay(terminal, sparse, reader, available, prepared);
+      const overlay = await resolveWithheldNotebookOverlay(
+        terminal,
+        sparse,
+        reader,
+        available,
+        prepared,
+        undefined,
+        undefined,
+        aliases,
+      );
       return readOverlaidGraph(reader, overlay);
     });
     expect(actual.error?.code).toBe(expected.error?.code);

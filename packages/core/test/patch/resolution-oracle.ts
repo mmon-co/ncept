@@ -67,7 +67,7 @@ async function families({ terminal, bases, store, options }: ResolutionCase) {
 async function compare(input: ResolutionCase) {
   const { store } = input;
   // Stored resolution is independent of the host's playgrounds.
-  const set = baseSetOf(input);
+  const set = await baseSetOf(input);
   const { ref, packed } = baseSetTerminal(set);
   const source: SparsePatchStore = {
     getManifest: async (d) => (d === ref.digest ? packed.manifest : store.getManifest(d)),

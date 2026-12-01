@@ -33,6 +33,7 @@ import {
   type SemanticOperation as Op,
 } from "./model.js";
 import { canonicalJson } from "../digest.js";
+import { notebookBaseSelection, type NodeAliases } from "./node-aliases.js";
 import {
   contributedValue,
   matchesMask,
@@ -442,10 +443,20 @@ function resolvePrefixReading(
   withheld: boolean,
   working?: ExactPatchRef,
   workingManifest?: PatchManifest,
+  aliases?: NodeAliases,
 ) {
   return withheld
-    ? resolveWithheldNotebookOverlay(terminal, store, prefix.base, bases, prefix.prepared, working, workingManifest)
-    : resolveNotebookOverlay(terminal, store, prefix.base, prefix.prepared, bases, working, workingManifest);
+    ? resolveWithheldNotebookOverlay(
+        terminal,
+        store,
+        prefix.base,
+        bases,
+        prefix.prepared,
+        working,
+        workingManifest,
+        aliases,
+      )
+    : resolveNotebookOverlay(terminal, store, prefix.base, prefix.prepared, bases, working, workingManifest, aliases);
 }
 
 /** Try a ready prefix against an already-compiled untranslated Notebook. */
@@ -455,11 +466,21 @@ export async function tryVariantPrefixOverlay(
   original: BaseSet,
   prefix: VariantPrefixReading,
   availableBases?: readonly BaseRef[],
+  aliases?: NodeAliases,
 ) {
   const bases = availableBases ?? (await readSparseManifest(store, terminal)).bases;
   const replaced = await variantReadingBases(original, prefix.base, bases);
   try {
-    const overlay = await resolvePrefixReading(terminal, store, prefix, replaced, availableBases !== undefined);
+    const overlay = await resolvePrefixReading(
+      terminal,
+      store,
+      prefix,
+      replaced,
+      availableBases !== undefined,
+      undefined,
+      undefined,
+      aliases,
+    );
     return { ...prefix, overlay };
   } catch (error) {
     if (!(error instanceof PatchCompileError)) throw error;
@@ -595,6 +616,7 @@ async function replayNarrowingVariant(
   variant: View,
   withheld: boolean,
   rebasedMasks: readonly ExactContributionMask[],
+  aliases?: NodeAliases,
 ): Promise<VariantResolution> {
   const m = await readSparseManifest(store, terminal);
   const unpack = async (read: View, manifest: PatchManifest) => ({
@@ -611,7 +633,7 @@ async function replayNarrowingVariant(
     undefined,
     undefined,
     withheld ? bases : undefined,
-    undefined,
+    aliases?.size ? notebookBaseSelection(bases, aliases) : undefined,
     demand,
   );
   const stale = new Map(
@@ -630,6 +652,7 @@ export async function tryWorkingVariantReading(
   layer: VariantLayerRefs,
   variant: SparsePatchInput,
   availableBases?: readonly BaseRef[],
+  aliases?: NodeAliases,
 ) {
   try {
     let reading = view(variant);
@@ -677,6 +700,7 @@ export async function tryWorkingVariantReading(
         reading,
         availableBases !== undefined,
         staleMasks,
+        aliases,
       );
     const combined = merge(terminal, [reading, { store, overrides: new Map() }]);
     const overlay = await resolvePrefixReading(
@@ -687,6 +711,7 @@ export async function tryWorkingVariantReading(
       availableBases !== undefined,
       variant.terminal,
       synthesized,
+      aliases,
     );
     return { ...prefix, overlay: { ...overlay, staleMasks: [...overlay.staleMasks, ...staleMasks] } };
   } catch (error) {
@@ -705,17 +730,30 @@ export async function resolveVariantPrefixOverlay(
   store: SparsePatchStore,
   prefixes: readonly (VariantPrefixReading | undefined)[],
   availableBases?: readonly BaseRef[],
+  aliases?: NodeAliases,
 ): Promise<VariantPrefixReading & { overlay: NotebookOverlay }> {
   const [own, ...longer] = prefixes;
   if (!own) return invalid("missing the Notebook's own base set");
   const original = { bases: storedBases(await readBaseResolutionState(own.base)) };
   for (const prefix of longer.toReversed()) {
     if (!prefix) continue;
-    const reading = await tryVariantPrefixOverlay(terminal, store, original, prefix, availableBases);
+    const reading = await tryVariantPrefixOverlay(terminal, store, original, prefix, availableBases, aliases);
     if (reading) return reading;
   }
   const bases = availableBases ?? (await readSparseManifest(store, terminal)).bases;
-  return { ...own, overlay: await resolvePrefixReading(terminal, store, own, bases, availableBases !== undefined) };
+  return {
+    ...own,
+    overlay: await resolvePrefixReading(
+      terminal,
+      store,
+      own,
+      bases,
+      availableBases !== undefined,
+      undefined,
+      undefined,
+      aliases,
+    ),
+  };
 }
 
 /** Resolve authorized direct bases with their original takes. Withhold the terminal delta

@@ -3,6 +3,7 @@ import { attachmentDigest } from "../../src/digest";
 import {
   NO_NODE_ALIASES,
   candidateRevision,
+  extractSparseClosure,
   notebookNodeAliases,
   notebookSelection,
   packPatchContent,
@@ -13,11 +14,13 @@ import {
   resolveSparsePatch,
   sparseNotebookSelection,
   sparseStoreFromContents,
+  sparseStoreFromBundle,
   type BaseTake,
   type Material,
   type NodeId,
   type PatchContent,
   type SemanticOperation,
+  type SparsePatchStore,
 } from "../../src/patch";
 
 const namespace = "node-abc-" as const;
@@ -70,33 +73,64 @@ test.each(["dense", "sparse"])(
       baseOps: readonly SemanticOperation[],
       overlay: (base: ReturnType<typeof candidateRevision>["ref"]) => readonly SemanticOperation[],
       take?: BaseTake,
+      publisherNamespace: typeof namespace | false = namespace,
+      anotherRoot = false,
     ) {
       const metadata = { properties: {}, citations: [] };
       const baseContent: PatchContent = { metadata, bases: [], delta: { operations: baseOps } };
       const base = candidateRevision("patch-published", baseContent);
+      const other = candidateRevision("patch-other", {
+        metadata,
+        bases: [],
+        delta: {
+          operations: [node("node-other"), { kind: "add-material", material: problem("node-other", "omitted") }],
+        },
+      });
       const content: PatchContent = {
         metadata,
-        bases: [{ ...base.ref, ...(take && { take }) }],
+        bases: [
+          { ...base.ref, ...(take && { take }) },
+          ...(anotherRoot ? [{ ...other.ref, take: { kind: "only", nodes: [] } as const }] : []),
+        ],
         delta: { operations: [node("node-x"), ...overlay(base.ref)] },
       };
       const notebook = candidateRevision("patch-personal", content);
       const aliases = notebookNodeAliases(
-        namespace,
+        publisherNamespace || undefined,
         ["node-x"],
         baseOps.flatMap((op) => (op.kind === "add-node" ? [op.node.id] : [])),
       );
+      const revisions = [base, ...(anotherRoot ? [other] : []), notebook];
       if (mode === "sparse") {
         const selection = sparseNotebookSelection(packPatchContent(content).manifest, aliases);
-        return (await resolveSparsePatch(notebook.ref, sparseStoreFromContents([content, baseContent]), { selection }))
-          .graph;
+        const full = sparseStoreFromContents(revisions);
+        if (!anotherRoot) return (await resolveSparsePatch(notebook.ref, full, { selection })).graph;
+        const partial = sparseStoreFromBundle(await extractSparseClosure(notebook.ref, full, { selection }));
+        const store: SparsePatchStore = {
+          ...full,
+          getChunk: (d, owner) => (owner === other.ref.digest ? partial.getChunk(d, owner) : full.getChunk(d, owner)),
+        };
+        return (await resolveSparsePatch(notebook.ref, store, { selection })).graph;
       }
-      const bundle = { terminal: notebook.ref, revisions: [base, notebook] };
+      const bundle = { terminal: notebook.ref, revisions };
       return resolvePatchBundle(bundle, undefined, notebookSelection(bundle, aliases));
     }
 
     const publishedOps = [node(alpha), node("node-y"), edge(alpha, "node-y")];
     const materialOps = [...publishedOps, { kind: "add-material", material: published } as const];
     const take = { kind: "only", nodes: ["node-x", "node-y"] } as const;
+    const set: SemanticOperation = {
+      kind: "add-metadata-set",
+      metadataSet: { id: "metadata-summary", subjects: [{ kind: "node", id: alpha }], properties: {} },
+    };
+    for (const held of [namespace, false] as const) {
+      const graph = await read([...publishedOps, set], () => [], take, held, true);
+      expect(graph.nodes).toEqual([{ id: "node-x" }, { id: "node-y" }]);
+      expect(graph.edges).toHaveLength(held ? 1 : 0);
+      expect(graph.metadataSets).toHaveLength(held ? 1 : 0);
+    }
+    const needed = await read(publishedOps, () => [edge("node-x", "node-y")], "needed", namespace, true);
+    expect(provenanceOf(needed.provenance.edges, "edge-pattern")).toHaveLength(2);
     for (const [edits, effective] of [
       [[], original],
       [[{ kind: "edit-material", material: revised }], revised],
