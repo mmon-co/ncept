@@ -199,7 +199,7 @@ function* assess(
   }
   const criteria: Record<string, string> = {
     attempted:
-      "Did the learner try to do what the posed task asks? A question counts when the task asks for one. Asking about the task without trying it does not count. Count an explicit I don't know as an attempt.",
+      "Use the Node criteria to interpret references in the posed task (such as 'write one'). Did the learner supply a candidate answer or try to do the requested work, regardless of correctness? A question addressed to an interviewee counts when the task asks for an interview question. Asking about the task without trying it does not count. Count an explicit I don't know as an attempt.",
     dontKnow: "Is the learner explicitly saying they do not know the answer to the posed task?",
   };
   let index = 0;
