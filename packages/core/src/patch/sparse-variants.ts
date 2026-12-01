@@ -11,7 +11,7 @@ import {
   type BaseSet,
   type StoredBaseResolution,
 } from "./base-resolution.js";
-import { PatchCompileError } from "./errors.js";
+import { PatchCompileError, SparsePatchStoreError } from "./errors.js";
 import { prepareNotebookReplay, type NotebookReplayRequest } from "./prepared-replay.js";
 import {
   packPatchContent,
@@ -96,10 +96,18 @@ function merge(terminal: ExactPatchRef, views: readonly Omit<View, "terminal">[]
         }
       },
       async getChunk(d, owner) {
+        // A later view may carry synthesized chunks under the same owner's exact ref.
+        let refusal: SparsePatchStoreError | undefined;
         for (const { store } of views) {
-          const value = await store.getChunk(d, owner);
-          if (value) return value;
+          try {
+            const value = await store.getChunk(d, owner);
+            if (value) return value;
+          } catch (error) {
+            if (!(error instanceof SparsePatchStoreError)) throw error;
+            refusal ??= error;
+          }
         }
+        if (refusal) throw refusal;
       },
     },
   };
@@ -140,7 +148,7 @@ async function decodeVariant<T>(read: () => Promise<T>): Promise<T> {
   try {
     return await read();
   } catch (error) {
-    if (error instanceof PatchCompileError) throw error;
+    if (error instanceof PatchCompileError || error instanceof SparsePatchStoreError) throw error;
     return invalid(String(error));
   }
 }
