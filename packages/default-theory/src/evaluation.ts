@@ -199,7 +199,7 @@ function* assess(
   }
   const criteria: Record<string, string> = {
     attempted:
-      "Did the learner attempt the posed task (including an explicit I don't know), rather than ask a question, discuss it, dispute a verdict, or quit without answering?",
+      "Did the learner try to do what the posed task asks? Writing a question counts when that is the task. Asking about the task without trying it does not count. Count an explicit I don't know as an attempt.",
     dontKnow: "Is the learner explicitly saying they do not know the answer to the posed task?",
   };
   let index = 0;
