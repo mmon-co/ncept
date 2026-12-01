@@ -1,5 +1,13 @@
 import { expect, test } from "bun:test";
-import { reifyView, resolvePatchBundle, type ExactPatchRef, type PatchRevision } from "../../src/patch";
+import {
+  reifyView,
+  relocateReifiedEntities,
+  resolvePatchBundle,
+  type Citation,
+  type ExactPatchRef,
+  type PatchContent,
+  type PatchRevision,
+} from "../../src/patch";
 import { evaluateView } from "../../src/patch/view";
 
 function ref(identity: `patch-${string}`, fill: string): ExactPatchRef {
@@ -137,6 +145,120 @@ test("reification creates an independent root from exactly the View result", () 
       },
     },
   ]);
+});
+
+test("capture qualifies authored identities and restores retained references to their stored names", () => {
+  const citation = {
+    kind: "reified_from",
+    source: ref("patch-notebook", "8"),
+    formerBases: [],
+    entities: {
+      nodes: [{ source: "node-own", target: "node-own" }],
+      edges: [
+        { source: "edge-own", target: "edge-own" },
+        { source: "edge-kept", target: "edge-kept" },
+      ],
+      metadataSets: [
+        { source: "metadata-own", target: "metadata-own" },
+        { source: "metadata-kept", target: "metadata-kept" },
+      ],
+      materials: [],
+    },
+  } as const satisfies Citation;
+  const capture: PatchContent = {
+    bases: [{ ...ref("patch-retained", "9"), take: { kind: "only", nodes: ["node-base"], edges: ["edge-old-kept"] } }],
+    delta: {
+      operations: [
+        { kind: "add-node", node: { id: "node-own" } },
+        { kind: "add-edge", edge: { id: "edge-own", from: "node-own", to: "node-base" } },
+        {
+          kind: "add-metadata-set",
+          metadataSet: {
+            id: "metadata-own",
+            subjects: [
+              { kind: "node", id: "node-own" },
+              { kind: "edge", id: "edge-own" },
+            ],
+            properties: {},
+          },
+        },
+        {
+          kind: "define-tag",
+          tag: {
+            name: "topic:group",
+            nodes: ["node-own"],
+            edges: ["edge-own", "edge-kept"],
+            metadataSets: ["metadata-own", "metadata-kept"],
+          },
+        },
+      ],
+    },
+    metadata: { properties: {}, citations: [citation, citation] },
+  };
+  const aliases = {
+    nodes: new Map<`node-${string}`, `node-${string}`>(),
+    edges: new Map([["edge-old-kept", "edge-kept"]] as const),
+    metadataSets: new Map([["metadata-old-kept", "metadata-kept"]] as const),
+  };
+  const relocated = relocateReifiedEntities(capture, "node-abc-", aliases);
+  expect(relocated.bases).toEqual(capture.bases);
+  expect(relocated.delta.operations).toEqual([
+    { kind: "add-node", node: { id: "node-abc-own" } },
+    { kind: "add-edge", edge: { id: "edge-abc-own", from: "node-abc-own", to: "node-base" } },
+    {
+      kind: "add-metadata-set",
+      metadataSet: {
+        id: "metadata-abc-own",
+        subjects: [
+          { kind: "node", id: "node-abc-own" },
+          { kind: "edge", id: "edge-abc-own" },
+        ],
+        properties: {},
+      },
+    },
+    {
+      kind: "define-tag",
+      tag: {
+        name: "topic:group",
+        nodes: ["node-abc-own"],
+        edges: ["edge-abc-own", "edge-old-kept"],
+        metadataSets: ["metadata-abc-own", "metadata-old-kept"],
+      },
+    },
+  ]);
+  expect(relocated.metadata.citations).toEqual([
+    citation,
+    {
+      ...citation,
+      entities: {
+        nodes: [{ source: "node-own", target: "node-abc-own" }],
+        edges: [
+          { source: "edge-own", target: "edge-abc-own" },
+          { source: "edge-kept", target: "edge-old-kept" },
+        ],
+        metadataSets: [
+          { source: "metadata-own", target: "metadata-abc-own" },
+          { source: "metadata-kept", target: "metadata-old-kept" },
+        ],
+        materials: [],
+      },
+    },
+  ]);
+  for (const entities of [
+    { ...citation.entities, edges: [...citation.entities.edges, { source: "edge-abc-own", target: "edge-abc-own" }] },
+    {
+      ...citation.entities,
+      metadataSets: [...citation.entities.metadataSets, { source: "metadata-abc-own", target: "metadata-abc-own" }],
+    },
+  ] as const) {
+    expect(() =>
+      relocateReifiedEntities(
+        { ...capture, metadata: { ...capture.metadata, citations: [{ ...citation, entities }] } },
+        "node-abc-",
+        aliases,
+      ),
+    ).toThrow("would have the same capture identity");
+  }
 });
 
 test("non-reification Citations never become Patch dependencies", () => {
