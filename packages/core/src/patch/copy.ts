@@ -85,6 +85,7 @@ export function relocateBaseTake(
   take: BaseTake,
   node: (id: NodeId) => NodeId,
   edge?: (id: EdgeId) => EdgeId,
+  metadata?: (id: MetadataSetId) => MetadataSetId,
 ): BaseTake {
   function query(term: BaseQuery): BaseQuery {
     if ("nodes" in term) return { nodes: term.nodes.map(node) };
@@ -106,7 +107,12 @@ export function relocateBaseTake(
   }
   if (take === "needed") return take;
   if (take.kind === "only")
-    return { ...take, nodes: take.nodes.map(node), ...(edge && take.edges && { edges: take.edges.map(edge) }) };
+    return {
+      ...take,
+      nodes: take.nodes.map(node),
+      ...(edge && take.edges && { edges: take.edges.map(edge) }),
+      ...(metadata && take.metadataSets && { metadataSets: take.metadataSets.map(metadata) }),
+    };
   return take.include === undefined ? take : { ...take, include: query(take.include) };
 }
 
