@@ -12,6 +12,7 @@ import {
   emptyPatch,
   latestMissionRevision,
   MISSION_SUGGESTIONS_PROPERTY,
+  publisherNamespaces,
   withPatchMissionPointers,
   type Mission,
 } from "@mmon-co/ncept-core";
@@ -149,8 +150,19 @@ test("local publication freezes a Profile Mission and pull adopts the public def
 
 test("a local publisher reads their adopted Mission release under the Notebook's own Node names", async () => {
   const fixture = await selfAdoptionFixture();
-  const { options, credentials, open, share, namespace, otherNamespace, qualified, prerequisite, target, edge } =
-    fixture;
+  const {
+    options,
+    credentials,
+    open,
+    share,
+    namespace,
+    otherNamespace,
+    qualified,
+    qualifiedOther,
+    prerequisite,
+    target,
+    edge,
+  } = fixture;
   try {
     const { host: writer, mission, release } = await share("writer", "publisher");
     expect((await writer.profile.read()).manifest.nodeNamespaces).toEqual([namespace]);
@@ -172,15 +184,58 @@ test("a local publisher reads their adopted Mission release under the Notebook's
     const ownRefusal = await reader.hub.pull(release.url).catch((error: unknown) => error);
     expect(ownRefusal).toMatchObject({
       message:
+        "Cannot adopt Hub release anonymously: edge 'edge-beat' matches your Notebook. If this is your release, sign in as its publisher and retry.",
+    });
+    expect(await snapshot()).toEqual(before);
+    await fixture.releaseContent("patch-legacy-beat", fixture.legacyOwn);
+    const legacyRefusal = await reader.hub.pull("patch-legacy-beat@0.1.0").catch((error: unknown) => error);
+    expect(legacyRefusal).toMatchObject({
+      message:
         "Cannot adopt Hub release: edge 'edge-beat' cannot change endpoints. If this is your release, sign in as its publisher and retry.",
     });
     expect(await snapshot()).toEqual(before);
+
+    const nodeSets = [target, prerequisite].map(
+      (id) => ({ id: `metadata-${id}`, subjects: [{ kind: "node", id }] }) as const,
+    );
+    const assertStrangerPair = async (
+      host: typeof reader,
+      publisher: typeof namespace,
+      qualify: typeof qualified,
+      reversed: boolean,
+    ) => {
+      const { graph } = await host.profile.read();
+      const names = publisherNamespaces(publisher);
+      expect(graph.edges).toHaveLength(2);
+      expect(graph.edges).toEqual(
+        expect.arrayContaining([
+          edge,
+          {
+            id: `${names.edge}beat`,
+            from: qualify(reversed ? target : prerequisite),
+            to: qualify(reversed ? prerequisite : target),
+          },
+        ]),
+      );
+      expect(graph.metadataSets).toHaveLength(4);
+      expect(graph.metadataSets.map(({ id, subjects }) => ({ id, subjects }))).toEqual(
+        expect.arrayContaining([
+          ...nodeSets,
+          ...[prerequisite, target].map((id) => ({
+            id: `${names.metadataSet}${id}`,
+            subjects: [{ kind: "node", id: qualify(id) }],
+          })),
+        ]),
+      );
+    };
     await fixture.releaseContent("patch-stranger", fixture.stranger);
-    const strangerRefusal = await reader.hub.pull("patch-stranger@0.1.0").catch((error: unknown) => error);
-    expect(strangerRefusal).toMatchObject({
-      message: "Cannot adopt Hub release: edge 'edge-beat' cannot change endpoints.",
-    });
-    expect(await snapshot()).toEqual(before);
+    const { host: strangerReader } = await open("stranger-reader");
+    await strangerReader.hub.pull("patch-stranger@0.1.0");
+    await assertStrangerPair(strangerReader, otherNamespace, qualifiedOther, true);
+    const { host: signedReader } = await open("signed-reader");
+    await credentials("signed-reader", "other");
+    await signedReader.hub.pull(release.url);
+    await assertStrangerPair(signedReader, namespace, qualified, false);
 
     await credentials("reader", "publisher");
     await reader.hub.pull(release.url);
@@ -193,6 +248,7 @@ test("a local publisher reads their adopted Mission release under the Notebook's
       const { graph } = await readNotebook(name);
       expect(graph.nodes.map(({ id }) => id).sort()).toEqual([target, prerequisite]);
       expect(graph.edges).toEqual([edge]);
+      expect(graph.metadataSets.map(({ id, subjects }) => ({ id, subjects }))).toEqual(nodeSets);
       const reopened = await openHost(options(name));
       const imported = (await reopened.missions.list()).find(
         ({ mission }) => mission.source?.patch.identity === release.ref.identity,
