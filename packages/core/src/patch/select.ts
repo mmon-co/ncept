@@ -262,9 +262,14 @@ export function tagMembersFragment(
   return fragment;
 }
 
-function coneFragment(graph: ResolvedGraph, targets: readonly NodeId[], dependents = false): Fragment {
-  const nodes = new Set<NodeId>();
-  const edges = new Set<EdgeId>();
+/** A target cone uses only graph structure, so it also works over a read-only projection. */
+export function targetCone<N extends string, E extends string>(
+  graph: { nodes: readonly { id: N }[]; edges: readonly { id: E; from: N; to: N }[] },
+  targets: readonly N[],
+  dependents = false,
+) {
+  const nodes = new Set<N>();
+  const edges = new Set<E>();
   const pending = [...targets];
   while (pending.length > 0) {
     const node = pending.shift();
@@ -281,6 +286,11 @@ function coneFragment(graph: ResolvedGraph, targets: readonly NodeId[], dependen
         pending.push(dependents ? edge.to : edge.from);
       }
   }
+  return { nodes, edges };
+}
+
+function coneFragment(graph: ResolvedGraph, targets: readonly NodeId[], dependents = false): Fragment {
+  const { nodes, edges } = targetCone(graph, targets, dependents);
   const fragment: Fragment = { nodes, edges, metadataSets: new Set(), tags: new Set() };
   const metadataSets = new Set(
     graph.metadataSets
