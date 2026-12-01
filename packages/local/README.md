@@ -53,7 +53,7 @@ Graph drafts stay unsaved until a confirmed `propose`. Mission and guidance/grap
 ## Hub and web exchange
 
 ```ts
-// No sign-in for a public or unlisted release. Exact addresses also work: patch-id@1.0.0.
+// No sign-in for a public or unlisted release. Exact addresses also work: patch-id@1.0.0 or patch-id@sha256:<digest>.
 const ref = await host.hub.pull("https://co.mmon.co/ncept/hub/patch-example/releases/1.0.0");
 await host.hub.signIn(); // system browser, OAuth PKCE with a loopback callback
 const release = await host.hub.publish({ patch: ref, version: "1.0.0", title: "My map" });
@@ -63,7 +63,7 @@ const imported = await host.hub.importFrom("web"); // web Profile replaces local
 await host.sessions.open({ mode: "authoring", resume: imported.sessions[0] });
 ```
 
-Pull verifies the release's sparse Merkle closure and surviving blobs before adding the release as a direct base of the personal Patch. Publish retains exact bases: a base readable on that Hub can be reused as-is; any other base must have its complete chunks and attachment bytes available for capture. Share flattens the Mission's View. Profile exchange carries the selected Notebook reading and the personal Patch's full authored delta so it can still be edited.
+Pull verifies the release's sparse Merkle closure and surviving blobs before adding the release as a direct base of the personal Patch. A Hub migration receipt can resolve a retired version or digest to the same release in its current storage format. Publish retains exact bases: a base readable on that Hub can be reused as-is; any other base must have its complete chunks and attachment bytes available for capture. Share flattens the Mission's View. Profile exchange carries the selected Notebook reading and the personal Patch's full authored delta so it can still be edited.
 
 Account operations require `signIn` once; initialize web Main before the first export to web. The MCP SDK discovers the protected resource and authorization server, registers the client, requests `patches publish learn`, and refreshes saved tokens when necessary. Credentials are private (`0600`), outside the Profile and exchange archive.
 

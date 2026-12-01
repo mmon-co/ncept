@@ -13,6 +13,7 @@ import {
   isContentDigest,
   isMissionRevision,
   latestMissionRevision,
+  notebookBundleForRevision,
   isPatchId,
   migrateTheoryPatchClosure,
   PATCH_MISSIONS_PROPERTY,
@@ -24,6 +25,7 @@ import {
   reifyProfileMissions,
   reifySparseView,
   releasePrecedenceKey,
+  compareReleaseVersions,
   resolveTheory,
   resolveSparsePatch,
   resolvedGraphAttachments,
@@ -154,8 +156,8 @@ function releaseAddress(value: string, base: string) {
   const segment = match ? decodeURIComponent(match[2] ?? "") : exact?.[1];
   const patchId = page && segment ? idOf(segment, "patch") : segment;
   const version = match ? decodeURIComponent(match[3] ?? "") : exact?.[2];
-  if (!isPatchId(patchId) || !version) throw new Error("Use a Hub release page URL or patch-id@version");
-  releasePrecedenceKey(version);
+  if (!isPatchId(patchId) || !version) throw new Error("Use a Hub release URL, patch-id@version, or patch-id@digest");
+  if (!isContentDigest(version)) releasePrecedenceKey(version);
   return { base: match ? hubBaseUrl(match[1] ?? "") : base, patchId, version };
 }
 function releasePath(patchId: string, version: string) {
@@ -273,7 +275,9 @@ export function connectHub(
 ): Host["hub"] {
   const base = hubBaseUrl(options.url);
   const resource = base + "/mcp";
-  const headers = { "User-Agent": options.userAgent ?? "@mmon-co/ncept-local/" + metadata.version };
+  const headers = {
+    "User-Agent": (options.userAgent ?? "@mmon-co/ncept-local/" + metadata.version) + " release-alias/1",
+  };
   async function connected<T>(
     operation: (call: <R>(name: string, args: Record<string, unknown>) => Promise<R>) => Promise<T>,
   ) {
@@ -374,11 +378,34 @@ export function connectHub(
         signed && signed.status !== 401 && signed.status !== 403 ? signed : await fetched(endpoint, { headers });
       if (!wire.ok) throw new Error("Hub request failed (" + wire.status + "): " + (await wire.text()));
       const response: unknown = await wire.json();
-      if (!object(response) || response.patchId !== selected.patchId || response.version !== selected.version)
+      const pinnedDigest = isContentDigest(selected.version) ? selected.version : undefined;
+      if (
+        !object(response) ||
+        response.patchId !== selected.patchId ||
+        typeof response.version !== "string" ||
+        (!pinnedDigest && response.version !== selected.version)
+      )
         throw new Error("Hub release address mismatch");
       const requirement = theoryRequirement(response.theoryRequirement);
       const { bundle, graph } = await verifySparseBundle(response.bundle);
       if (bundle.terminal.identity !== selected.patchId) throw new Error("Hub release identity mismatch");
+      const alias = response.alias;
+      let version = response.version;
+      let previousDigest: ContentDigest | undefined;
+      if (alias !== undefined) {
+        if (
+          !object(alias) ||
+          !isContentDigest(alias.previousDigest) ||
+          typeof alias.version !== "string" ||
+          alias.version === version ||
+          compareReleaseVersions(alias.version, version) !== 0
+        )
+          throw new Error("Invalid Hub release alias");
+        version = alias.version;
+        previousDigest = alias.previousDigest;
+      }
+      if (pinnedDigest && bundle.terminal.digest !== pinnedDigest && previousDigest !== pinnedDigest)
+        throw new Error("Hub release digest mismatch");
       const refs = new Set(graph.patchOrder.map(exactPatchRefKey));
       if (!Array.isArray(response.baseTheoryRequirements)) throw new Error("Invalid Hub base Theory requirements");
       const baseRequirements = new Map<string, TheoryRequirement>();
@@ -404,9 +431,20 @@ export function connectHub(
           theoryPatchNeedsMigration(theory, pin),
         );
         if (rewrites.some(Boolean)) {
+          // The wire reading carries subject pages, not every keyed lookup directory.
+          // Reconstruct authored operations from those pages; the dense bundle checks their exact digests.
+          const store = bundleStore(bundle);
+          const contents = new Map(
+            await Promise.all(
+              bundle.manifests.map(
+                async ([digest, manifest]) =>
+                  [digest, await indexedPatchContentAsync(manifest, store.getChunk)] as const,
+              ),
+            ),
+          );
           const { terminal, revisions } = migrateTheoryPatchClosure(
             theory,
-            bundleStore(bundle).dense(bundle.terminal),
+            notebookBundleForRevision(bundle.terminal, contents),
             requirement,
             baseRequirements,
           );
@@ -474,7 +512,7 @@ export function connectHub(
             ...(item.assessment === undefined ? {} : { assessment: relocateGuidance(item.assessment, node) }),
             source: {
               patch: bundle.terminal,
-              version: selected.version,
+              version,
               suggestionId: item.id,
               ...(item.origin === undefined ? {} : { origin: item.origin }),
             },
