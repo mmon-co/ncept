@@ -13,7 +13,15 @@ import { takeBase } from "./select.js";
 import { discoveryTags } from "./metadata.js";
 import { isGuidanceEntries, GUIDANCE_PROPERTIES } from "./guidance.js";
 import { CAPABILITY_PROPERTIES } from "./capabilities.js";
-import { NO_NODE_ALIASES, relativeNodeId, type NodeAliases } from "./node-aliases.js";
+import {
+  NO_NODE_ALIASES,
+  NO_NOTEBOOK_ALIASES,
+  publisherNamespaces,
+  relativeNodeId,
+  type NodeAliases,
+  type NodeNamespace,
+  type NotebookAliases,
+} from "./node-aliases.js";
 import {
   provenanceOf,
   contributionKey,
@@ -27,6 +35,8 @@ import type {
   BaseTake,
   ClosedPatchBundle,
   ContributionProvenance,
+  EdgeId,
+  EntityMapping,
   ExactContributionMask,
   ExactPatchRef,
   MetadataSet,
@@ -512,27 +522,86 @@ export function relocateReifiedNodes(
   node: (id: NodeId) => NodeId,
   aliases = NO_NODE_ALIASES,
 ): PatchContent {
-  const moves = new Map<NodeId, NodeId>([
-    ...Array.from(aliases, ([absolute, relative]) => [relative, absolute] as const),
-    ...content.delta.operations.flatMap((op) => {
-      if (op.kind !== "add-node") return [];
-      const target = node(op.node.id);
-      return target === op.node.id ? [] : [[op.node.id, target] as const];
-    }),
-  ]);
-  if (moves.size === 0) return content;
-  const relocate = (id: NodeId) => moves.get(id) ?? id;
+  return relocateReified(content, node, { ...NO_NOTEBOOK_ALIASES, nodes: aliases });
+}
+
+/** Qualify the entities authored by this capture; retained references use their stored IDs. */
+export function relocateReifiedEntities(
+  content: PatchContent,
+  namespace: NodeNamespace | undefined,
+  aliases = NO_NOTEBOOK_ALIASES,
+): PatchContent {
+  if (namespace === undefined) return relocateReified(content, (id) => id, aliases);
+  const { edge, metadataSet } = publisherNamespaces(namespace);
+  return relocateReified(
+    content,
+    (id) => (id.startsWith(namespace) ? id : `${namespace}${id.slice("node-".length)}`),
+    aliases,
+    (id) => (id.startsWith(edge) ? id : `${edge}${id.slice("edge-".length)}`),
+    (id) => (id.startsWith(metadataSet) ? id : `${metadataSet}${id.slice("metadata-".length)}`),
+  );
+}
+
+function relocateReified(
+  content: PatchContent,
+  node: (id: NodeId) => NodeId,
+  aliases: NotebookAliases,
+  edge?: (id: EdgeId) => EdgeId,
+  metadataSet?: (id: MetadataSetId) => MetadataSetId,
+): PatchContent {
+  const invert = <Id extends string>(map: ReadonlyMap<Id, Id>) =>
+    new Map(Array.from(map, ([qualified, relative]) => [relative, qualified] as const));
+  const nodes = invert(aliases.nodes);
+  const edges = invert(aliases.edges);
+  const metadataSets = invert(aliases.metadataSets);
+  const move = <Id extends string>(map: Map<Id, Id>, id: Id, qualify: (id: Id) => Id) => {
+    const target = qualify(id);
+    if (target !== id) map.set(id, target);
+  };
+  for (const op of content.delta.operations) {
+    if (op.kind === "add-node") move(nodes, op.node.id, node);
+    if (edge && op.kind === "add-edge") move(edges, op.edge.id, edge);
+    if (metadataSet && op.kind === "add-metadata-set") move(metadataSets, op.metadataSet.id, metadataSet);
+  }
+  if (!nodes.size && !edges.size && !metadataSets.size) return content;
+  const lookup =
+    <Id extends string>(map: ReadonlyMap<Id, Id>) =>
+    (id: Id) =>
+      map.get(id) ?? id;
+  const relocateNode = lookup(nodes);
+  const relocateEdge = lookup(edges);
+  const relocateMetadata = lookup(metadataSets);
+  const relocateTargets = <Id extends string>(
+    mappings: readonly EntityMapping<Id>[],
+    relocate: (id: Id) => Id,
+    kind: string,
+  ) => {
+    const relocated = mappings.map(({ source, target }) => ({ source, target: relocate(target) }));
+    if (new Set(relocated.map(({ target }) => target)).size !== relocated.length)
+      throw new PatchCompileError("duplicate-entity", `Two selected ${kind} would have the same capture identity`);
+    return relocated;
+  };
   return {
     ...content,
-    delta: { operations: relocateOperations(content.delta, relocate) },
+    delta: {
+      operations: relocateOperations(content.delta, relocateNode, { edge: relocateEdge, metadata: relocateMetadata }),
+    },
     metadata: {
       ...content.metadata,
       citations: content.metadata.citations.map((citation, index, citations) => {
         if (index !== citations.length - 1 || citation.kind !== "reified_from") return citation;
-        const nodes = citation.entities.nodes.map(({ source, target }) => ({ source, target: relocate(target) }));
-        if (new Set(nodes.map(({ target }) => target)).size !== nodes.length)
-          throw new PatchCompileError("duplicate-entity", "Two selected Nodes would have the same capture identity");
-        return { ...citation, entities: { ...citation.entities, nodes } };
+        const { entities } = citation;
+        return {
+          ...citation,
+          entities: {
+            ...entities,
+            nodes: nodes.size ? relocateTargets(entities.nodes, relocateNode, "Nodes") : entities.nodes,
+            edges: edges.size ? relocateTargets(entities.edges, relocateEdge, "Edges") : entities.edges,
+            metadataSets: metadataSets.size
+              ? relocateTargets(entities.metadataSets, relocateMetadata, "MetadataSets")
+              : entities.metadataSets,
+          },
+        };
       }),
     },
   };
