@@ -1117,10 +1117,14 @@ export function resolveOrdered(
   }
   const relative = aliases.nodes.size || aliases.edges.size || aliases.metadataSets.size;
   const metadata = (id: MetadataSetId) => relativeNodeId(aliases.metadataSets, id);
-  const read = (owner: ExactPatchRef, op: SemanticOperation) =>
-    relative && !sameExactPatchRef(owner, terminal)
-      ? relocateOperation(op, readNode, { edge: readEdge, metadata })
+  const read: ReadOperation = (owner, op) => {
+    if (!relative) return op;
+    if (!sameExactPatchRef(owner, terminal)) return relocateOperation(op, readNode, { edge: readEdge, metadata });
+    // The Notebook's own tag demanded its authored operands, but displays the selected entities.
+    return op.kind === "define-tag" && (aliases.edges.size || aliases.metadataSets.size)
+      ? relocateOperation(op, (id) => id, { edge: readEdge, metadata })
       : op;
+  };
 
   for (const revision of orderedRevisions) {
     const own = sameExactPatchRef(revision.ref, terminal);
