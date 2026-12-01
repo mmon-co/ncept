@@ -15,12 +15,14 @@ import {
   latestMissionRevision,
   isPatchId,
   migrateTheoryPatchClosure,
+  notebookStructuralAliases,
   PATCH_MISSIONS_PROPERTY,
   readReifiedMissions,
   relocateGuidance,
   relativeNodeId,
   NO_NODE_ALIASES,
   type NodeId,
+  type NodeNamespace,
   reifyProfileMissions,
   reifySparseView,
   releasePrecedenceKey,
@@ -234,7 +236,30 @@ function theoryRequirement(value: unknown): TheoryRequirement {
   return { theory: value.theory, range: value.range };
 }
 
-function couldBeOwnRelease(current: ValidatedProfile, conflict: EdgeEndpointConflict, incoming: ResolvedGraph) {
+const publisherSignIn = " If this is your release, sign in as its publisher and retry.";
+
+function possibleOwnEdge(current: ValidatedProfile, incoming: ResolvedGraph) {
+  const own = current.personal.delta.operations;
+  const ownEdges = new Set(own.flatMap((op) => (op.kind === "add-edge" ? [op.edge.id] : [])));
+  const namespaces = new Set<NodeNamespace>();
+  for (const { id } of incoming.edges) {
+    const [, key, suffix] = /^edge-([0-9a-f]{64})-(.+)$/.exec(id) ?? [];
+    if (!key || !ownEdges.has(`edge-${suffix}`)) continue;
+    const namespace: NodeNamespace = `node-${key}-`;
+    if (!current.manifest.nodeNamespaces?.includes(namespace)) namespaces.add(namespace);
+  }
+  if (!namespaces.size) return;
+  const declarations = [
+    ...incoming.nodes.map((node) => ({ kind: "add-node", node }) as const),
+    ...incoming.edges.map((edge) => ({ kind: "add-edge", edge }) as const),
+  ];
+  for (const namespace of namespaces) {
+    const edge = notebookStructuralAliases(namespace, own, declarations).edges.values().next().value;
+    if (edge !== undefined) return edge;
+  }
+}
+
+function couldBeOwnLegacyRelease(current: ValidatedProfile, conflict: EdgeEndpointConflict, incoming: ResolvedGraph) {
   const ownNodes = new Set<NodeId>();
   let ownEdge: StructureEdge | undefined;
   for (const op of current.personal.delta.operations) {
@@ -421,6 +446,15 @@ export function connectHub(
           "Cannot adopt Hub release; its publisher must republish for the installed Theory: " + String(error),
         );
       }
+      // Anonymous adoption cannot establish ownership. Refuse before persisting qualified Mission
+      // targets that would stop resolving once this Profile learns its publisher namespace.
+      if (namespace === undefined) {
+        const edge = possibleOwnEdge(current, reading.graph);
+        if (edge !== undefined)
+          throw new Error(
+            `Cannot adopt Hub release anonymously: edge '${edge}' matches your Notebook.${publisherSignIn}`,
+          );
+      }
       const blobs = await fetchReleaseBlobs(endpoint, headers, graph);
       const adopted = reading.bundle.terminal;
       const manifest = new Map(reading.bundle.manifests).get(adopted.digest);
@@ -441,10 +475,9 @@ export function connectHub(
         })
         .catch((error: unknown) => {
           if (!(error instanceof EdgeEndpointConflict)) throw error;
-          const signIn = couldBeOwnRelease(current, error, reading.graph)
-            ? ". If this is your release, sign in as its publisher and retry."
-            : ".";
-          throw new Error("Cannot adopt Hub release: " + error.message + signIn, { cause: error });
+          const signIn =
+            namespace === undefined && couldBeOwnLegacyRelease(current, error, reading.graph) ? publisherSignIn : "";
+          throw new Error("Cannot adopt Hub release: " + error.message + "." + signIn, { cause: error });
         });
       const node = (id: NodeId) => relativeNodeId(candidate.selection.aliases?.nodes ?? NO_NODE_ALIASES, id);
       const existing = new Set<string>();

@@ -7,6 +7,7 @@ import {
   emptyPatch,
   extractSparseClosure,
   relocateMissionSuggestions,
+  relocateReifiedEntities,
   relocateReifiedNodes,
   sparseStoreFromContents,
   verifySparseBundle,
@@ -14,7 +15,7 @@ import {
   type NodeId,
   type PatchId,
 } from "@mmon-co/ncept-core";
-import { defaultTheory, DEFAULT_THEORY_REQUIREMENT } from "@mmon-co/ncept-default-theory";
+import { defaultTheory, DEFAULT_THEORY_REQUIREMENT, graphDraftBatch } from "@mmon-co/ncept-default-theory";
 import { clearHubCredentials, init, openHost, unpackDirectory } from "../../src";
 import { hubRequest } from "./scripted-hub";
 
@@ -28,11 +29,23 @@ const qualified = qualify(namespace);
 const prerequisite = "node-steady" as const;
 const target = "node-pattern" as const;
 const edge = { id: "edge-beat", from: prerequisite, to: target } as const;
-const content = composePatch(emptyPatch(), [
-  { kind: "add-node", node: { id: prerequisite } },
-  { kind: "add-node", node: { id: target } },
-  { kind: "add-edge", edge },
-]);
+function chart(reversed = false) {
+  return composePatch(
+    emptyPatch(),
+    graphDraftBatch.compile(
+      {
+        nodes: [
+          { id: prerequisite, label: "Clap steadily" },
+          { id: target, label: "Clap a short pattern" },
+        ],
+        edges: [reversed ? { ...edge, from: target, to: prerequisite } : edge],
+      },
+      { nodes: [], edges: [] },
+      [],
+    ).operations,
+  );
+}
+const content = chart();
 
 export async function selfAdoptionFixture() {
   const root = await mkdtemp(join(tmpdir(), "concept-self-adoption-"));
@@ -56,7 +69,7 @@ export async function selfAdoptionFixture() {
           const original = completeContents.get(draft.digest);
           if (!original) throw new Error("Missing Mission capture");
           const rename = qualify(caller);
-          const relocated = relocateReifiedNodes(original, rename);
+          const relocated = relocateReifiedEntities(original, caller);
           const published = { ...relocated, metadata: relocateMissionSuggestions(relocated.metadata, rename) };
           const ref = await releaseContent(
             caller === namespace ? "patch-published-beat" : "patch-other-beat",
@@ -129,18 +142,13 @@ export async function selfAdoptionFixture() {
     namespace,
     otherNamespace,
     qualified,
+    qualifiedOther: qualify(otherNamespace),
     prerequisite,
     target,
     edge,
     noEdge: composePatch(emptyPatch(), [{ kind: "add-node", node: { id: target } }]),
-    stranger: relocateReifiedNodes(
-      composePatch(emptyPatch(), [
-        { kind: "add-node", node: { id: prerequisite } },
-        { kind: "add-node", node: { id: target } },
-        { kind: "add-edge", edge: { ...edge, from: target, to: prerequisite } },
-      ]),
-      qualify(otherNamespace),
-    ),
+    legacyOwn: relocateReifiedNodes(content, qualified),
+    stranger: relocateReifiedEntities(chart(true), otherNamespace),
     async close() {
       await site.stop(true);
       await rm(root, { recursive: true, force: true });
@@ -184,6 +192,7 @@ if (import.meta.main) {
           nodeNamespaces: manifest.nodeNamespaces,
           nodes: graph.nodes.map(({ id }) => id).sort(),
           edges: graph.edges,
+          metadataSets: graph.metadataSets,
           missionTargets: mission?.targets.map(({ node }) => node),
           guidanceNodes: mission?.guidance?.flatMap(({ nodes }) => nodes ?? []),
         }),
@@ -196,9 +205,17 @@ if (import.meta.main) {
     const before = await files(reader.profile.dir);
     console.log("anonymous own release: " + (await refusal(reader.hub.pull(release.url))));
     console.log("  profile byte-identical: " + same(before, await files(reader.profile.dir)));
-    await fixture.releaseContent("patch-stranger", fixture.stranger);
-    console.log("stranger release: " + (await refusal(reader.hub.pull("patch-stranger@0.1.0"))));
+    await fixture.releaseContent("patch-legacy-beat", fixture.legacyOwn);
+    console.log("anonymous legacy own release: " + (await refusal(reader.hub.pull("patch-legacy-beat@0.1.0"))));
     console.log("  profile byte-identical: " + same(before, await files(reader.profile.dir)));
+    await fixture.releaseContent("patch-stranger", fixture.stranger);
+    const { host: strangerReader } = await fixture.open("stranger-reader");
+    await strangerReader.hub.pull("patch-stranger@0.1.0");
+    await checkpoint("anonymous stranger release (reversed Edge)", "stranger-reader");
+    const { host: signedReader } = await fixture.open("signed-reader");
+    await fixture.credentials("signed-reader", "other");
+    await signedReader.hub.pull(release.url);
+    await checkpoint("signed-in stranger release (same-direction Edge)", "signed-reader");
     await fixture.credentials("reader", "publisher");
     await reader.hub.pull(release.url);
     await checkpoint("reader after publisher sign-in retry", "reader");
@@ -216,7 +233,7 @@ if (import.meta.main) {
     await checkpoint("writer after adopting the other account's and a retained release", "writer");
     const { host: anonymous } = await fixture.open("anonymous", fixture.noEdge);
     await anonymous.hub.pull(release.url);
-    await checkpoint("unknown namespace, no Edge conflict", "anonymous");
+    await checkpoint("unknown namespace, only Nodes overlap", "anonymous");
   } finally {
     await fixture.close();
   }

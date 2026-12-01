@@ -27,7 +27,7 @@ try {
       },
     ]);
   }
-  // Supply the new wire shape while Hub capture itself still writes Node-only namespaces.
+  // Serve the same exact release to both readers.
   const release = await fixture.releaseContent(
     "patch-publisher-relative",
     relocateReifiedEntities(chart("Published pattern"), fixture.namespace),
