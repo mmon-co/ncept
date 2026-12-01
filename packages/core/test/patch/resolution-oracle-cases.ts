@@ -22,6 +22,8 @@ export function selectedBasesOf({ bases, options }: ResolutionCase): readonly Ba
 }
 
 export async function baseSetOf(input: ResolutionCase): Promise<BaseSet> {
+  // Lazy: the oracle preload loads this module first, and a static import of src/patch here
+  // initializes its module cycle out of order (translation.ts reads PEDAGOGY_* before init).
   const { effectiveNotebookBases } = await import("../../src/patch");
   return { bases: effectiveNotebookBases(selectedBasesOf(input), input.options.selection?.aliases) };
 }
