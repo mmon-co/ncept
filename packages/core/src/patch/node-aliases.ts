@@ -1,6 +1,29 @@
-import { exactPatchRefKey, type ExactPatchRef, type NodeId, type PatchId, type SemanticOperation } from "./model.js";
+import {
+  exactPatchRefKey,
+  type EdgeId,
+  type ExactPatchRef,
+  type MetadataSetId,
+  type NodeId,
+  type PatchId,
+  type SemanticOperation,
+} from "./model.js";
 
 export type NodeNamespace = `node-${string}-`;
+export type EdgeNamespace = `edge-${string}-`;
+export type MetadataSetNamespace = `metadata-${string}-`;
+
+/**
+ * A publisher's Edge and MetadataSet namespaces share its Node namespace's key:
+ * `node-<key>-` names `edge-<key>-` and `metadata-<key>-`. Profiles and principals store only
+ * the Node namespace.
+ */
+export function publisherNamespaces(namespace: NodeNamespace): {
+  edge: EdgeNamespace;
+  metadataSet: MetadataSetNamespace;
+} {
+  const key = namespace.slice("node-".length, -1);
+  return { edge: `edge-${key}-`, metadataSet: `metadata-${key}-` };
+}
 
 /**
  * How a principal's own published Nodes read inside one of its Notebooks. Capture names a
@@ -17,6 +40,24 @@ export type NodeNamespace = `node-${string}-`;
 export type NodeAliases = ReadonlyMap<NodeId, NodeId>;
 
 export const NO_NODE_ALIASES: NodeAliases = new Map();
+
+/** Qualified Edge IDs to the Notebook's short IDs, under the rules NodeAliases states. */
+export type EdgeAliases = ReadonlyMap<EdgeId, EdgeId>;
+/** Qualified MetadataSet IDs to the Notebook's short IDs, under the rules NodeAliases states. */
+export type MetadataSetAliases = ReadonlyMap<MetadataSetId, MetadataSetId>;
+
+/** How a principal's own published Nodes, Edges and MetadataSets read inside one of its Notebooks. */
+export interface NotebookAliases {
+  readonly nodes: NodeAliases;
+  readonly edges: EdgeAliases;
+  readonly metadataSets: MetadataSetAliases;
+}
+
+export const NO_NOTEBOOK_ALIASES: NotebookAliases = {
+  nodes: NO_NODE_ALIASES,
+  edges: new Map(),
+  metadataSets: new Map(),
+};
 
 /** Keep the Notebook's Node names with its base bindings wherever a reading is passed on. */
 export interface PatchSelection extends ReadonlyMap<PatchId, ExactPatchRef> {

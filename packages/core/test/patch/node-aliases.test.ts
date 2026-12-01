@@ -7,6 +7,7 @@ import {
   notebookSelection,
   packPatchContent,
   provenanceOf,
+  publisherNamespaces,
   relativeNodeId,
   resolvePatchBundle,
   resolveSparsePatch,
@@ -31,6 +32,10 @@ test("a Notebook's own published Nodes read by their short IDs", () => {
 test("a short ID a base also declares keeps its qualified twin distinct", () => {
   const aliases = notebookNodeAliases(namespace, ["node-clap-a-beat"], ["node-clap-a-beat"]);
   expect(relativeNodeId(aliases, "node-abc-clap-a-beat")).toBe("node-abc-clap-a-beat");
+});
+
+test("a publisher's Edge and MetadataSet namespaces share its Node namespace's key", () => {
+  expect(publisherNamespaces(namespace)).toEqual({ edge: "edge-abc-", metadataSet: "metadata-abc-" });
 });
 
 test("without a namespace nothing is relative", () => {
