@@ -1,4 +1,4 @@
-import { isNodeId, type EdgeId, type NodeId, type ResolvedGraph } from "../patch/index.js";
+import { isNodeId, type EdgeId, type Material, type NodeId, type ResolvedGraph } from "../patch/index.js";
 import type { ModeEntry, SessionMode } from "./modes.js";
 import type { TheoryMigration } from "./migrations.js";
 import type { MissionRun, MissionRunReading } from "../run.js";
@@ -204,6 +204,12 @@ export type MissionContext = Readonly<{
   /** Learner-scoped run reading. The host selects upcoming stops from readMissionPath. */
   run?: MissionRunReading & Readonly<{ next: readonly LessonReading[] }>;
 }>;
+/** A host-authored Material may be openable by identity without a portable content attachment. */
+export type AuthoredMaterial = Readonly<{
+  material: Pick<Material, "playground" | "type" | "id" | "about"> &
+    Partial<Pick<Material, "content" | "meta" | "dependsOn">>;
+  provenance: readonly { readonly kind: "application"; readonly session: string }[];
+}>;
 export type ChatContext<S> = Context<S> &
   Readonly<{
     surface: SurfaceId;
@@ -228,6 +234,8 @@ export type ChatContext<S> = Context<S> &
     /** The current Lesson and checklist, from the same reading as the header. */
     lesson?: LessonProgress;
     openSurfaces?: readonly { readonly surface: SurfaceId; readonly about: readonly NodeId[] }[];
+    /** Live Materials the host can resolve outside the Patch graph, for the requested reading. */
+    authoredMaterials?: readonly AuthoredMaterial[];
   }>;
 export type ChatSetup<S = unknown> = Readonly<{
   /** Stable instructions placed before the conversation. */
