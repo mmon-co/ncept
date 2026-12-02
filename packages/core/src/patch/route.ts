@@ -1,19 +1,20 @@
 import { PatchCompileError } from "./errors.js";
 import type { NodeId, ResolvedGraph, StructureNode } from "./model.js";
-import { selectGraph } from "./select.js";
 
 export type RouteResult =
   | { readonly kind: "found"; readonly nodes: readonly StructureNode[] }
   | { readonly kind: "missing-target"; readonly target: NodeId };
 
 /** Returns the target's complete prerequisite cone in stable dependency order. */
-export function route(graph: ResolvedGraph, target: NodeId): RouteResult {
-  if (!graph.nodes.some(({ id }) => id === target)) return { kind: "missing-target", target };
-  const cone = selectGraph(graph, { cone: { targets: [target] } });
-  const nodes = new Map(cone.nodes.map((node) => [node.id, node]));
+export function route(graph: Pick<ResolvedGraph, "nodes" | "edges">, target: NodeId): RouteResult {
+  const nodes = new Map(graph.nodes.map((node) => [node.id, node]));
+  if (!nodes.has(target)) return { kind: "missing-target", target };
   const prerequisites = new Map<NodeId, NodeId[]>();
-  for (const node of cone.nodes) prerequisites.set(node.id, []);
-  for (const edge of cone.edges) prerequisites.get(edge.to)?.push(edge.from);
+  for (const { from, to } of graph.edges) {
+    const incoming = prerequisites.get(to);
+    if (incoming) incoming.push(from);
+    else prerequisites.set(to, [from]);
+  }
 
   const ordered: StructureNode[] = [];
   const visited = new Set<NodeId>();
@@ -22,12 +23,13 @@ export function route(graph: ResolvedGraph, target: NodeId): RouteResult {
     if (visited.has(id)) return;
     if (active.has(id)) throw new PatchCompileError("dependency-cycle", "dependency edges contain a cycle");
 
+    const node = nodes.get(id);
+    if (node === undefined) throw new PatchCompileError("dangling-query", `cone targets missing node '${id}'`);
     active.add(id);
     for (const prerequisite of prerequisites.get(id) ?? []) visit(prerequisite);
     active.delete(id);
     visited.add(id);
-    const node = nodes.get(id);
-    if (node !== undefined) ordered.push(node);
+    ordered.push(node);
   };
 
   visit(target);

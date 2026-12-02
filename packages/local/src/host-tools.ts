@@ -1,21 +1,24 @@
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import {
-  applyGraphDiff,
   attachmentDigest,
-  compileGraphDiff,
+  compileSparseGraphDiff,
   composePatch,
+  graphDraftOperationKey,
   isMaterialMeta,
   isMission,
   isNodeId,
+  NO_NODE_ALIASES,
+  notebookBaseSelection,
   nodeCascadedProperty,
   parseGraphQuery,
-  revisionContent,
   projectVisualGraph,
   sameExactPatchRef,
   selectGraph,
   tagIndex,
   type ExactPatchRef,
+  type GraphDraftBatch,
+  type SemanticOperation,
   type HostCapability,
   type JsonSchema,
   type Material,
@@ -24,6 +27,7 @@ import {
   type Skill,
 } from "@mmon-co/ncept-core";
 import type { HostTool, HostToolResult, ModeSwitch } from "./host.js";
+import { PackedPatches } from "./packed.js";
 import type { LearningHost } from "./learning.js";
 import { localPayload, platform, sessionStates, transcript, type LocalSession } from "./runtime.js";
 import { mechanics } from "./mechanics.js";
@@ -94,17 +98,41 @@ async function acceptContent<S>(
   ]);
   return to;
 }
-function graphDiff<S>(host: LearningHost<S>, input: Record<string, unknown>, session: LocalSession) {
+function putBatch(previous: readonly SemanticOperation[], puts: readonly SemanticOperation[]) {
+  const indexed = new Map<string | SemanticOperation | number, SemanticOperation>();
+  for (const [i, operation] of previous.entries()) indexed.set(graphDraftOperationKey(operation) ?? i, operation);
+  for (const operation of puts) indexed.set(graphDraftOperationKey(operation) ?? operation, operation);
+  return [...indexed.values()];
+}
+
+function graphDiff<S>(
+  host: LearningHost<S>,
+  input: Record<string, unknown>,
+  session: LocalSession,
+  batch?: GraphDraftBatch,
+) {
   return host.runtime.snapshot().then(async (view) => {
-    if (!Array.isArray(input.operations)) throw new Error("Expected graph operations");
-    const compiled = compileGraphDiff(
-      view.bundle,
-      operations(input.operations),
-      input.targets === undefined ? session.about : nodes(input.targets),
-      citations(input.citations),
-      input.retractions === undefined ? [] : strings(input.retractions),
+    const draft = batch && host.drafts.get(session.id);
+    const previous = draft && draft.base === view.graph.terminal.digest ? draft.edits : undefined;
+    const typed = batch?.compile(input, view.graph, previous?.operations ?? []);
+    if (!typed && !Array.isArray(input.operations)) throw new Error("Expected graph operations");
+    const ordered = typed && input.operations === undefined ? [] : operations(input.operations);
+    const edits = {
+      operations: typed ? putBatch(previous?.operations ?? [], [...typed.operations, ...ordered]) : ordered,
+      targets:
+        typed?.targets ?? (input.targets === undefined ? (previous?.targets ?? session.about) : nodes(input.targets)),
+      citations: input.citations === undefined ? (previous?.citations ?? []) : citations(input.citations),
+      retractions: input.retractions === undefined ? (previous?.retractions ?? []) : strings(input.retractions),
+    };
+    const compiled = await compileSparseGraphDiff(
+      { terminal: view.bundle.terminal, store: PackedPatches.fromFiles(await host.runtime.profile.files()) },
+      edits.operations,
+      edits.targets,
+      edits.citations,
+      edits.retractions,
+      notebookBaseSelection(view.personal.bases, NO_NODE_ALIASES),
     );
-    return { view, compiled, content: applyGraphDiff(await host.runtime.content(), compiled) };
+    return { view, compiled, edits, content: compiled.content };
   });
 }
 function page(items: readonly unknown[], input: Record<string, unknown>) {
@@ -125,6 +153,7 @@ export function hostTools<S>(
   capabilities: readonly HostCapability[],
   skills: readonly Skill[],
   metadataKeys: readonly string[],
+  batch?: GraphDraftBatch,
 ): readonly HostTool[] {
   const tools: HostTool[] = [];
   function mount(
@@ -241,7 +270,8 @@ export function hostTools<S>(
             };
           }
           case "patch": {
-            const patch = input.ref === undefined ? view : await host.runtime.snapshot(exactRef(input.ref));
+            const patch =
+              input.ref === undefined ? view : await host.runtime.readPatch(exactRef(input.ref), view.profile);
             return { content: patch.bundle };
           }
           case "session": {
@@ -281,11 +311,23 @@ export function hostTools<S>(
   if (capabilities.includes("graph-draft")) {
     mount(
       "edit_graph_draft",
-      "Compile graph operations against the personal Patch. This replaces the unsaved draft, not the Profile. Propose graph-diff to ask the learner to accept it.",
-      schema(graphProperties, ["operations"]),
+      (batch
+        ? "Add nodes, edges, tags and targets to the unsaved graph draft; raw Core operations run after the typed fields. A call with operations alone replaces the draft. "
+        : "Compile graph operations into a draft against the personal Patch. ") +
+        "Propose graph-diff to ask the learner to accept it.",
+      schema({ ...graphProperties, ...batch?.properties }, batch ? [] : ["operations"]),
       async (raw, session) => {
-        const prepared = await graphDiff(host, raw, session);
-        host.drafts.set(session.id, { base: prepared.view.graph.terminal.digest, content: prepared.content });
+        const typed =
+          batch &&
+          Object.keys(batch.properties).some(
+            (key) => Object.hasOwn(raw, key) && (key !== "targets" || raw.operations === undefined),
+          );
+        const prepared = await graphDiff(host, raw, session, typed ? batch : undefined);
+        host.drafts.set(session.id, {
+          base: prepared.view.graph.terminal.digest,
+          content: prepared.content,
+          edits: prepared.edits,
+        });
         return { content: { status: "draft", report: prepared.compiled.report, graph: prepared.compiled.graph } };
       },
     );
@@ -557,15 +599,20 @@ export function hostTools<S>(
           .map((entry) => localPayload(entry, "local.patch"))
           .filter((entry) => entry !== undefined)
           .at(-1);
-        if (!entry || !object(entry.from) || !object(entry.to) || entry.to.digest !== view.graph.terminal.digest)
+        if (
+          !entry ||
+          entry.undoUnavailable ||
+          !object(entry.from) ||
+          !object(entry.to) ||
+          entry.to.digest !== view.graph.terminal.digest
+        )
           throw new Error("No current Session edit to undo");
         const before = await host.runtime.snapshot(exactRef(entry.from));
-        const revision = before.bundle.revisions.find(({ ref }) => sameExactPatchRef(ref, before.bundle.terminal));
-        if (!revision) throw new Error("Undo revision is missing");
+
         return {
           content: {
             status: "restored",
-            patch: await acceptContent(host, session, view.graph.terminal, revisionContent(revision)),
+            patch: await acceptContent(host, session, view.graph.terminal, before.personal),
           },
         };
       },

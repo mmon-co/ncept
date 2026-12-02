@@ -1,5 +1,6 @@
 import type { ContentDigest } from "../digest.js";
 import type { Tag, TagIndex } from "../theory/theory.js";
+import type { PatchSelection } from "./node-aliases.js";
 
 export type PatchId = `patch-${string}`;
 export type NodeId = `node-${string}`;
@@ -32,6 +33,8 @@ export interface Material {
   readonly about: readonly NodeId[];
   readonly content: Attachment;
   readonly meta: MaterialMeta;
+  /** Available to open explicitly; leave out of automatic Lesson openings. */
+  readonly onDemand?: true;
   /** Materials this one reads when opened, such as a Set's Problems or a library a code workspace imports. Acyclic. */
   readonly dependsOn?: readonly MaterialRef[];
 }
@@ -51,6 +54,27 @@ export type MetadataValue =
 export interface ExactPatchRef {
   readonly identity: PatchId;
   readonly digest: ContentDigest;
+}
+
+export type BaseQuery =
+  | Extract<GraphQuery, { readonly tag: string } | { readonly cone: unknown } | { readonly dependents: unknown }>
+  | { readonly nodes: readonly NodeId[] }
+  | { readonly union: readonly [BaseQuery, BaseQuery, ...BaseQuery[]] }
+  | { readonly intersection: readonly [BaseQuery, BaseQuery, ...BaseQuery[]] }
+  | { readonly difference: readonly [BaseQuery, BaseQuery] };
+export type BaseTake =
+  | "needed"
+  | { readonly kind: "needed"; readonly include?: BaseQuery }
+  | {
+      readonly kind: "only";
+      readonly nodes: readonly NodeId[];
+      readonly edges?: readonly EdgeId[];
+      readonly metadataSets?: readonly MetadataSetId[];
+      readonly materials?: readonly MaterialRef[];
+      readonly tagSubjects?: readonly string[];
+    };
+export interface BaseRef extends ExactPatchRef {
+  readonly take?: BaseTake;
 }
 
 export function exactPatchRefKey(ref: ExactPatchRef): string {
@@ -173,13 +197,29 @@ export type SemanticOperation =
   | { readonly kind: "define-tag"; readonly tag: TaggedSet }
   | { readonly kind: "mask-contribution"; readonly mask: ExactContributionMask };
 
+/** Content keys for the entity puts of a graph draft. */
+export function graphDraftOperationKey(operation: SemanticOperation): string | undefined {
+  switch (operation.kind) {
+    case "add-node":
+      return operation.node.id;
+    case "add-edge":
+      return operation.edge.id;
+    case "add-metadata-set":
+      return operation.metadataSet.id;
+    case "define-tag":
+      return "tag:" + operation.tag.name;
+    default:
+      return undefined;
+  }
+}
+
 export interface SemanticDelta {
   readonly operations: readonly SemanticOperation[];
 }
 
 /** Canonical authored content: no own instance identity, lifecycle fields or embedded bytes. */
 export interface PatchContent {
-  readonly bases: readonly ExactPatchRef[];
+  readonly bases: readonly BaseRef[];
   readonly delta: SemanticDelta;
   readonly metadata: PatchMetadata;
 }
@@ -324,7 +364,7 @@ export interface VisualProjectionInput {
 
 export interface GraphCompilationInput {
   readonly bundle: ClosedPatchBundle;
-  readonly selection?: ReadonlyMap<PatchId, ExactPatchRef>;
+  readonly selection?: PatchSelection;
   readonly attachedTags?: readonly GraphTag[];
   readonly query?: GraphQuery;
   readonly tags?: TagIndex;

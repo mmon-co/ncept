@@ -1,36 +1,51 @@
+import { idOf, slugged } from "@mmon-co/ncept-core/resource-url";
 import { mkdtemp, rename, rm } from "node:fs/promises";
 import { dirname, basename, join } from "node:path";
 import { randomUUID } from "node:crypto";
 import metadata from "../package.json" with { type: "json" };
 import {
   attachmentDigest,
-  canonicalJson,
-  contentDigest,
-  bundleForRevision,
-  candidateRevision,
+  EdgeEndpointConflict,
+  contentAttachments,
+  extractSparseClosure,
   exactPatchRefKey,
-  isAttachment,
+  indexedPatchContentAsync,
   isContentDigest,
-  isMission,
   isMissionRevision,
+  latestMissionRevision,
+  notebookBundleForRevision,
   isPatchId,
   migrateTheoryPatchClosure,
-  notebookSelection,
-  reifyView,
+  notebookStructuralAliases,
+  PATCH_MISSIONS_PROPERTY,
+  readReifiedMissions,
+  relocateGuidance,
+  relativeNodeId,
+  NO_NODE_ALIASES,
+  type NodeId,
+  type NodeNamespace,
+  reifyProfileMissions,
+  reifySparseView,
   releasePrecedenceKey,
+  compareReleaseVersions,
   resolveTheory,
-  resolvePatchBundle,
+  resolveSparsePatch,
+  resolvedGraphAttachments,
   revisionContent,
+  theoryPatchNeedsMigration,
+  verifySparseBundle,
   sameExactPatchRef,
   selectGraph,
-  type Attachment,
-  type ClosedPatchBundle,
+  withReifiedMissions,
   type ContentDigest,
   type ExactPatchRef,
   type Mission,
-  type NodeId,
   type PatchContent,
-  type PatchRevision,
+  type ResolvedGraph,
+  type SparsePatchBundle,
+  type ReifiedMission,
+  type ReifiedMissionOrigin,
+  type StructureEdge,
   type TheoryRequirement,
 } from "@mmon-co/ncept-core";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -38,104 +53,96 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import { UnauthorizedError } from "@modelcontextprotocol/sdk/client/auth.js";
 import { hubBaseUrl, HubAuth, HubSignInRequired } from "./hub-auth.js";
 import { unpackDirectory, type ProfileDirectory } from "./directory.js";
+import { PackedPatches } from "./packed.js";
 import { object, parsePiSession } from "./sessions.js";
-import { validate, unpack, type ConfiguredTheory } from "./exchange.js";
+import { isNodeNamespace, validate, unpack, type ConfiguredTheory, type ValidatedProfile } from "./exchange.js";
 import type { Confirm, Host, HubOptions } from "./host.js";
 
-/**
- * One Mission's map as a standalone Patch: its targets and their prerequisites, flattened so
- * the release carries that map alone whatever Patches it was learnt from, and offering the
- * Mission to whoever opens it.
- */
-export function missionBundle(
-  patches: ClosedPatchBundle,
+/** Package a Mission's cone while keeping its contributing bases at their exact revisions. */
+export async function missionBundle(
+  { graph, patches }: Pick<Awaited<ReturnType<ProfileDirectory["read"]>>, "graph" | "patches">,
   mission: Mission,
   title: string,
-): { bundle: ClosedPatchBundle; skills: number } {
-  const graph = resolvePatchBundle(patches, new Set(["local"]), notebookSelection(patches));
-  const cone = selectGraph(graph, { cone: { targets: mission.targets.map(({ node }) => node) } });
+  origin?: ReifiedMissionOrigin,
+) {
+  const targetNodes = mission.targets.map(({ node }) => node);
+  const cone = selectGraph(graph, { cone: { targets: targetNodes } });
   if (!cone.nodes.length) throw new Error("This Mission has no map yet");
-  // Flattened: the link carries the Mission's map alone, whatever Patches it was learnt from.
-  const reified = reifyView(cone, {
-    metadata: { properties: { "patch:title": title, "patch:description": mission.statement }, citations: [] },
-  });
-  const provenance = reified.metadata.citations.find((citation) => citation.kind === "reified_from");
-  const mapped = new Map<NodeId, NodeId>(
-    provenance?.kind === "reified_from" ? provenance.entities.nodes.map(({ source, target }) => [source, target]) : [],
+  const store = bundleStore(patches);
+  const { nodes, edges, materials, metadataSets, metadataProperties } = cone.provenance;
+  const contributing = new Set(
+    [
+      ...nodes,
+      ...edges,
+      ...materials,
+      ...metadataSets,
+      ...metadataProperties.flatMap(([, p]) => Object.entries(p)),
+    ].flatMap(([, chain]) => chain.map(({ patch }) => exactPatchRefKey(patch))),
   );
-  const node = (id: NodeId) => mapped.get(id) ?? id;
-  const entries = (list: Mission["guidance"]) =>
-    list?.map((entry) => ({
-      ...entry,
-      ...(entry.nodes ? { nodes: entry.nodes.map(node) } : {}),
-      ...(entry.mode === "append"
-        ? {}
-        : "replace" in entry.mode
-          ? { mode: { replace: entry.mode.replace.map((ref) => ("name" in ref ? ref : { node: node(ref.node) })) } }
-          : { mode: { keep: entry.mode.keep.map((ref) => ("name" in ref ? ref : { node: node(ref.node) })) } }),
-    }));
-  const guidance = entries(mission.guidance);
-  const assessment = entries(mission.assessment);
+  // A direct base also stands for the contributions of its transitive bases.
+  const relevant = new Map<string, boolean>();
+  const contributes = (ref: ExactPatchRef): boolean => {
+    const key = exactPatchRefKey(ref);
+    const prior = relevant.get(key);
+    if (prior !== undefined) return prior;
+    const result = contributing.has(key) || store.manifests.get(ref.digest)?.bases.some(contributes) === true;
+    relevant.set(key, result);
+    return result;
+  };
+  const bases = store.manifests.get(graph.terminal.digest)?.bases.filter(contributes) ?? [];
+  const metadata = { properties: { "patch:title": title, "patch:description": mission.statement }, citations: [] };
+  // Full readings can omit lookup directories. Rebuild them from the authored pages
+  // when those pages suffice, checking the packed revision before it can supply any chunk.
+  for (const digest of new Set(graph.patchOrder.map((ref) => ref.digest))) {
+    const manifest = store.manifests.get(digest);
+    if (!manifest?.metadataSetIndex.some(([, root]) => !store.chunks.has(root))) continue;
+    const missing = Symbol();
+    try {
+      const content = await indexedPatchContentAsync(manifest, async (d) => {
+        const chunk = store.chunks.get(d);
+        if (!chunk) throw missing;
+        return chunk;
+      });
+      const rebuilt = new PackedPatches();
+      if (rebuilt.add(content) !== digest) throw new Error("Noncanonical Patch revision: " + digest);
+      for (const [d, chunk] of rebuilt.chunks) store.chunks.set(d, chunk);
+    } catch (error) {
+      if (error !== missing) throw error;
+    }
+  }
+  const reified = await reifySparseView(
+    cone,
+    { metadata },
+    {
+      bundle: { terminal: graph.terminal, store },
+      bases,
+      take: {
+        kind: "only",
+        nodes: cone.nodes.map(({ id }) => id),
+        edges: cone.edges.map(({ id }) => id),
+        materials: cone.materials.map(({ id, playground }) => ({ id, playground })),
+      },
+    },
+  );
   // The Hub offers this to whoever opens the link as a Mission they can start.
-  const suggestion = {
+  const suggestion: ReifiedMission = {
     id: randomUUID(),
     preselected: true,
     statement: mission.statement,
     shortName: title,
-    targetNodes: mission.targets.map((target) => node(target.node)),
-    ...(guidance?.length ? { guidance } : {}),
-    ...(assessment?.length ? { assessment } : {}),
+    targetNodes,
+    ...(mission.guidance?.length ? { guidance: mission.guidance } : {}),
+    ...(mission.assessment?.length ? { assessment: mission.assessment } : {}),
+    ...(origin === undefined ? {} : { origin }),
   };
   const content: PatchContent = {
     ...reified,
-    metadata: {
-      // The Hub records provenance itself and refuses it from a client.
-      citations: reified.metadata.citations.filter((citation) => citation.kind !== "reified_from"),
-      properties: { ...reified.metadata.properties, [MISSION_SUGGESTIONS]: canonicalJson([suggestion]) },
-    },
+    // The wire carries the retained refs and offers the Mission without the private source graph.
+    metadata: withReifiedMissions(metadata, [suggestion]),
   };
-  const revision = candidateRevision(`patch-${randomUUID()}`, content);
-  const bundle = bundleForRevision(revision.ref, new Map([[revision.ref.digest, content]]));
-  resolvePatchBundle(bundle);
+  const terminal = { identity: `patch-${randomUUID()}` as const, digest: store.add(content) };
+  const bundle = await extractSparseClosure(terminal, store, { completeTerminal: true });
   return { bundle, skills: cone.nodes.length };
-}
-
-/** The Application's metadata property for Missions a release offers its readers. */
-const MISSION_SUGGESTIONS = "application:mission-suggestions";
-
-function suggestedMissions(
-  revision: PatchRevision,
-  contents: ReadonlyMap<ContentDigest, PatchContent>,
-): { mission: Mission; preselected: boolean }[] {
-  const encoded = revision.metadata.properties[MISSION_SUGGESTIONS];
-  if (encoded === undefined) return [];
-  if (typeof encoded !== "string") throw new Error("Invalid Mission suggestions metadata");
-  const suggestions: unknown = JSON.parse(encoded);
-  if (!Array.isArray(suggestions)) throw new Error("Invalid Mission suggestions metadata");
-  const nodes = new Set(resolvePatchBundle(bundleForRevision(revision.ref, contents)).nodes.map(({ id }) => id));
-  const ids = new Set<string>();
-  return suggestions.map((item: unknown) => {
-    if (!object(item) || typeof item.id !== "string" || !item.id || !Array.isArray(item.targetNodes))
-      throw new Error("Invalid Mission suggestion");
-    const { statement, targetNodes, guidance, assessment, preselected } = item;
-    const mission: unknown = {
-      id: "hub-" + contentDigest([revision.ref.identity, item.id]),
-      statement,
-      priority: 1,
-      targets: targetNodes.map((node: unknown) => ({ node, provenance: revision.ref })),
-      ...(guidance === undefined ? {} : { guidance }),
-      ...(assessment === undefined ? {} : { assessment }),
-    };
-    if (
-      !isMission(mission) ||
-      ids.has(mission.id) ||
-      new Set(targetNodes).size !== targetNodes.length ||
-      mission.targets.some(({ node }) => !nodes.has(node))
-    )
-      throw new Error("Invalid Mission suggestion");
-    ids.add(mission.id);
-    return { mission, preselected: preselected === true };
-  });
 }
 
 interface ImportPreview {
@@ -148,10 +155,11 @@ function releaseAddress(value: string, base: string) {
   const api = value.match(/^(https?:\/\/.+)\/hub\/v1\/releases\/([^/]+)\/([^/?#]+)(?:[?#].*)?$/);
   const exact = value.match(/^(patch-[0-9a-z-]+)@(.+)$/);
   const match = page ?? api;
-  const patchId = match ? decodeURIComponent(match[2] ?? "") : exact?.[1];
+  const segment = match ? decodeURIComponent(match[2] ?? "") : exact?.[1];
+  const patchId = page && segment ? idOf(segment, "patch") : segment;
   const version = match ? decodeURIComponent(match[3] ?? "") : exact?.[2];
-  if (!isPatchId(patchId) || !version) throw new Error("Use a Hub release page URL or patch-id@version");
-  releasePrecedenceKey(version);
+  if (!isPatchId(patchId) || !version) throw new Error("Use a Hub release URL, patch-id@version, or patch-id@digest");
+  if (!isContentDigest(version)) releasePrecedenceKey(version);
   return { base: match ? hubBaseUrl(match[1] ?? "") : base, patchId, version };
 }
 function releasePath(patchId: string, version: string) {
@@ -162,49 +170,60 @@ async function fetched(url: string, init?: RequestInit): Promise<Response> {
   if (!response.ok) throw new Error("Hub request failed (" + response.status + "): " + (await response.text()));
   return response;
 }
-function attachments(bundle: ClosedPatchBundle): readonly Attachment[] {
-  const found = new Map<ContentDigest, Attachment>();
-  const add = (values: readonly unknown[]) => {
-    for (const value of values) if (isAttachment(value)) found.set(value.hash, value);
-  };
-  for (const revision of bundle.revisions) {
-    add(Object.values(revision.metadata.properties));
-    for (const operation of revision.delta.operations) {
-      if (operation.kind === "add-metadata-set") add(Object.values(operation.metadataSet.properties));
-      if (operation.kind === "add-material" || operation.kind === "edit-material") {
-        add([operation.material.content, ...Object.values(operation.material.meta)]);
-      }
-    }
+async function fetchReleaseBlobs(endpoint: string, headers: Record<string, string>, graph: ResolvedGraph) {
+  const hashes = [...new Set(Array.from(resolvedGraphAttachments(graph), (item) => item.hash))];
+  const blobs = new Map<ContentDigest, Uint8Array>();
+  function retain(hash: ContentDigest, bytes: Uint8Array) {
+    if (attachmentDigest(bytes) !== hash) throw new Error("Hub attachment digest mismatch: " + hash);
+    blobs.set(hash, bytes);
   }
-  return [...found.values()];
+  let legacy = false;
+  async function batch(group: ContentDigest[]): Promise<void> {
+    if (!legacy) {
+      const response = await fetch(endpoint + "/attachments", {
+        method: "POST",
+        headers: { ...headers, "Content-Type": "application/json" },
+        body: JSON.stringify({ hashes: group }),
+        signal: AbortSignal.timeout(120_000),
+      });
+      const batchRoute = response.headers.has("X-Hub-Attachment-Batch");
+      if (response.ok && batchRoute) {
+        const bytes = await response.arrayBuffer();
+        const frame = new DataView(bytes);
+        let offset = 0;
+        for (const hash of group) {
+          const length = frame.getUint32(offset);
+          retain(hash, new Uint8Array(bytes, offset + 4, length));
+          offset += 4 + length;
+        }
+        if (offset !== bytes.byteLength) throw new Error("Unexpected Hub attachment frame");
+        return;
+      }
+      if (response.status === 413) {
+        if (group.length > 1) {
+          const mid = Math.ceil(group.length / 2);
+          await batch(group.slice(0, mid));
+          await batch(group.slice(mid));
+          return;
+        }
+      } else if (!batchRoute && (response.ok || response.status === 404 || response.status === 405)) {
+        await response.body?.cancel();
+        legacy = true;
+      } else throw new Error("Hub request failed (" + response.status + "): " + (await response.text()));
+    }
+    for (const hash of group)
+      retain(hash, new Uint8Array(await (await fetched(endpoint + "/attachments/" + hash, { headers })).arrayBuffer()));
+  }
+  for (let i = 0; i < hashes.length; i += 256) await batch(hashes.slice(i, i + 256));
+  return blobs;
 }
-/** Reject malformed wire data before handing its typed operations to Core's bundle verifier. */
-function verifiedBundle(value: unknown): ClosedPatchBundle {
-  if (!object(value) || !object(value.terminal) || !Array.isArray(value.revisions))
-    throw new Error("Invalid Hub bundle");
-  const exact = (ref: unknown): ref is ExactPatchRef =>
-    object(ref) && isPatchId(ref.identity) && isContentDigest(ref.digest);
-  if (!exact(value.terminal)) throw new Error("Invalid Hub terminal");
-  const isRevision = (revision: unknown): revision is ClosedPatchBundle["revisions"][number] =>
-    object(revision) &&
-    exact(revision.ref) &&
-    Array.isArray(revision.bases) &&
-    revision.bases.every(exact) &&
-    object(revision.delta) &&
-    Array.isArray(revision.delta.operations) &&
-    object(revision.metadata) &&
-    object(revision.metadata.properties) &&
-    Array.isArray(revision.metadata.citations);
-  const revisions = value.revisions.map((revision: unknown) => {
-    if (!isRevision(revision)) throw new Error("Invalid Hub revision");
-    return revision;
-  });
-  const bundle = { terminal: value.terminal, revisions };
-  resolvePatchBundle(bundle);
-  return bundleForRevision(
-    bundle.terminal,
-    new Map(revisions.map((revision) => [revision.ref.digest, revisionContent(revision)])),
-  );
+
+const captureReading = { completeTerminal: true, includeCompleteBases: true };
+
+function bundleStore(bundle: SparsePatchBundle) {
+  const store = new PackedPatches();
+  store.include(bundle);
+  return store;
 }
 
 function theoryRequirement(value: unknown): TheoryRequirement {
@@ -219,6 +238,59 @@ function theoryRequirement(value: unknown): TheoryRequirement {
   return { theory: value.theory, range: value.range };
 }
 
+const publisherSignIn = " If this is your release, sign in as its publisher and retry.";
+
+function possibleOwnEdge(current: ValidatedProfile, incoming: ResolvedGraph) {
+  const own = current.personal.delta.operations;
+  const ownEdges = new Set(own.flatMap((op) => (op.kind === "add-edge" ? [op.edge.id] : [])));
+  const namespaces = new Set<NodeNamespace>();
+  for (const { id } of incoming.edges) {
+    const [, key, suffix] = /^edge-([0-9a-f]{64})-(.+)$/.exec(id) ?? [];
+    if (!key || !ownEdges.has(`edge-${suffix}`)) continue;
+    const namespace: NodeNamespace = `node-${key}-`;
+    if (!current.manifest.nodeNamespaces?.includes(namespace)) namespaces.add(namespace);
+  }
+  if (!namespaces.size) return;
+  const declarations = [
+    ...incoming.nodes.map((node) => ({ kind: "add-node", node }) as const),
+    ...incoming.edges.map((edge) => ({ kind: "add-edge", edge }) as const),
+  ];
+  for (const namespace of namespaces) {
+    const edge = notebookStructuralAliases(namespace, own, declarations).edges.values().next().value;
+    if (edge !== undefined) return edge;
+  }
+}
+
+function couldBeOwnLegacyRelease(current: ValidatedProfile, conflict: EdgeEndpointConflict, incoming: ResolvedGraph) {
+  const ownNodes = new Set<NodeId>();
+  let ownEdge: StructureEdge | undefined;
+  for (const op of current.personal.delta.operations) {
+    if (op.kind === "add-node") ownNodes.add(op.node.id);
+    if (op.kind === "add-edge" && op.edge.id === conflict.first.id) ownEdge = op.edge;
+  }
+  const published = incoming.edges.find(({ id }) => id === conflict.first.id);
+  if (!ownEdge || !published) return false;
+  const same = (a: StructureEdge, b: StructureEdge) => a.from === b.from && a.to === b.to;
+  if (
+    !(same(ownEdge, conflict.first) && same(published, conflict.other)) &&
+    !(same(ownEdge, conflict.other) && same(published, conflict.first))
+  )
+    return false;
+  const missing = new Set<string>();
+  for (const [short, qualified] of [
+    [ownEdge.from, published.from],
+    [ownEdge.to, published.to],
+  ] as const) {
+    if (short === qualified) continue;
+    const suffix = short.slice("node-".length);
+    if (!ownNodes.has(short) || !qualified.endsWith(suffix)) return false;
+    const prefix = qualified.slice(0, qualified.length - suffix.length);
+    if (!isNodeNamespace(prefix) || current.manifest.nodeNamespaces?.includes(prefix)) return false;
+    missing.add(prefix);
+  }
+  return missing.size === 1;
+}
+
 export function connectHub(
   profile: ProfileDirectory,
   theories: readonly ConfiguredTheory[],
@@ -228,7 +300,9 @@ export function connectHub(
 ): Host["hub"] {
   const base = hubBaseUrl(options.url);
   const resource = base + "/mcp";
-  const headers = { "User-Agent": options.userAgent ?? "@mmon-co/ncept-local/" + metadata.version };
+  const headers = {
+    "User-Agent": (options.userAgent ?? "@mmon-co/ncept-local/" + metadata.version) + " release-alias/1",
+  };
   async function connected<T>(
     operation: (call: <R>(name: string, args: Record<string, unknown>) => Promise<R>) => Promise<T>,
   ) {
@@ -276,26 +350,38 @@ export function connectHub(
     });
     return hash;
   }
-  /** Upload a closed bundle's attachments, capture it as a new Hub Patch and release it. */
+  /** Upload supplied content, capture it as a new Hub Patch and release it. */
   async function release(
-    bundle: ClosedPatchBundle,
+    bundle: SparsePatchBundle,
     blobs: ReadonlyMap<ContentDigest, Uint8Array>,
     version: string,
     visibility: "public" | "unlisted",
   ) {
+    const { completeContents } = await verifySparseBundle(bundle, captureReading);
+    const uploads = new Map(
+      [...completeContents.values()].flatMap(contentAttachments).map((attachment) => [attachment.hash, attachment]),
+    );
+    const title = completeContents.get(bundle.terminal.digest)?.metadata.properties["patch:title"];
     return connected(async (call) => {
-      for (const attachment of attachments(bundle)) {
-        const bytes = blobs.get(attachment.hash);
-        if (!bytes) throw new Error("Missing Profile blob: " + attachment.hash);
-        await upload(call, bytes, attachment.mediaType);
+      for (const [hash, attachment] of uploads) {
+        // A complete revision can still come from a sparse reading that omitted some blobs.
+        // Capture decides if the Hub can reuse those bytes or requires an upload.
+        const bytes = blobs.get(hash);
+        if (bytes) await upload(call, bytes, attachment.mediaType);
       }
-      const captured = await call<{ ref: ExactPatchRef }>("capture", { bundle });
+      const captured = await call<{ ref: ExactPatchRef; nodeNamespace?: unknown }>("capture", { bundle });
       await call("name", { patchId: captured.ref.identity, digest: captured.ref.digest, version });
       await call("publish", { patchId: captured.ref.identity, version, visibility });
+      if (isNodeNamespace(captured.nodeNamespace)) await profile.rememberNodeNamespace(captured.nodeNamespace);
       return {
         ref: captured.ref,
         version,
-        url: base + "/hub/" + captured.ref.identity + "/releases/" + encodeURIComponent(version),
+        url:
+          base +
+          "/hub/" +
+          encodeURIComponent(slugged(captured.ref.identity, typeof title === "string" ? title : undefined)) +
+          "/releases/" +
+          encodeURIComponent(version),
       };
     });
   }
@@ -303,13 +389,49 @@ export function connectHub(
     async pull(address) {
       const selected = releaseAddress(address, base);
       const endpoint = selected.base + releasePath(selected.patchId, selected.version);
-      const response: unknown = await (await fetched(endpoint, { headers })).json();
-      if (!object(response) || response.patchId !== selected.patchId || response.version !== selected.version)
+      const provider = selected.base === base ? await HubAuth.open(resource, options) : undefined;
+      const token = provider?.tokens()?.access_token;
+      const signed = token
+        ? await fetch(endpoint, {
+            headers: { ...headers, Authorization: "Bearer " + token },
+            redirect: "error",
+            cache: "no-store",
+            signal: AbortSignal.timeout(120_000),
+          })
+        : undefined;
+      const wire =
+        signed && signed.status !== 401 && signed.status !== 403 ? signed : await fetched(endpoint, { headers });
+      if (!wire.ok) throw new Error("Hub request failed (" + wire.status + "): " + (await wire.text()));
+      const response: unknown = await wire.json();
+      const pinnedDigest = isContentDigest(selected.version) ? selected.version : undefined;
+      if (
+        !object(response) ||
+        response.patchId !== selected.patchId ||
+        typeof response.version !== "string" ||
+        (!pinnedDigest && response.version !== selected.version)
+      )
         throw new Error("Hub release address mismatch");
       const requirement = theoryRequirement(response.theoryRequirement);
-      const bundle = verifiedBundle(response.bundle);
+      const { bundle, graph } = await verifySparseBundle(response.bundle);
       if (bundle.terminal.identity !== selected.patchId) throw new Error("Hub release identity mismatch");
-      const revisions = new Map(bundle.revisions.map((revision) => [exactPatchRefKey(revision.ref), revision]));
+      const alias = response.alias;
+      let version = response.version;
+      let previousDigest: ContentDigest | undefined;
+      if (alias !== undefined) {
+        if (
+          !object(alias) ||
+          !isContentDigest(alias.previousDigest) ||
+          typeof alias.version !== "string" ||
+          alias.version === version ||
+          compareReleaseVersions(alias.version, version) !== 0
+        )
+          throw new Error("Invalid Hub release alias");
+        version = alias.version;
+        previousDigest = alias.previousDigest;
+      }
+      if (pinnedDigest && bundle.terminal.digest !== pinnedDigest && previousDigest !== pinnedDigest)
+        throw new Error("Hub release digest mismatch");
+      const refs = new Set(graph.patchOrder.map(exactPatchRefKey));
       if (!Array.isArray(response.baseTheoryRequirements)) throw new Error("Invalid Hub base Theory requirements");
       const baseRequirements = new Map<string, TheoryRequirement>();
       for (const declaration of response.baseTheoryRequirements) {
@@ -321,74 +443,116 @@ export function connectHub(
         )
           throw new Error("Invalid Hub base Theory requirement");
         const key = exactPatchRefKey({ identity: declaration.ref.identity, digest: declaration.ref.digest });
-        if (!revisions.has(key) || baseRequirements.has(key) || key === exactPatchRefKey(bundle.terminal))
+        if (!refs.has(key) || baseRequirements.has(key) || key === exactPatchRefKey(bundle.terminal))
           throw new Error("Invalid Hub base Theory requirement");
         baseRequirements.set(key, theoryRequirement(declaration.requirement));
       }
-      const blobs = new Map<ContentDigest, Uint8Array>();
-      for (const { hash } of attachments(bundle)) {
-        const bytes = new Uint8Array(
-          await (await fetched(endpoint + "/attachments/" + hash, { headers })).arrayBuffer(),
-        );
-        if (attachmentDigest(bytes) !== hash) throw new Error("Hub attachment digest mismatch: " + hash);
-        blobs.set(hash, bytes);
-      }
+      const namespace = signed?.ok && isNodeNamespace(response.nodeNamespace) ? response.nodeNamespace : undefined;
       const current = await profile.read();
       const theory = resolveTheory(current.manifest.theory, theories);
-      let migrated: readonly PatchRevision[];
-      let adopted: PatchRevision;
+      let reading = { bundle, graph };
       try {
-        ({ terminal: adopted, revisions: migrated } = migrateTheoryPatchClosure(
-          theory,
-          bundle,
-          requirement,
-          baseRequirements,
-        ));
+        const rewrites = [requirement, ...baseRequirements.values()].map((pin) =>
+          theoryPatchNeedsMigration(theory, pin),
+        );
+        if (rewrites.some(Boolean)) {
+          // The wire reading carries subject pages, not every keyed lookup directory.
+          // Reconstruct authored operations from those pages; the dense bundle checks their exact digests.
+          const store = bundleStore(bundle);
+          const contents = new Map(
+            await Promise.all(
+              bundle.manifests.map(
+                async ([digest, manifest]) =>
+                  [digest, await indexedPatchContentAsync(manifest, store.getChunk)] as const,
+              ),
+            ),
+          );
+          const { terminal, revisions } = migrateTheoryPatchClosure(
+            theory,
+            notebookBundleForRevision(bundle.terminal, contents),
+            requirement,
+            baseRequirements,
+          );
+          if (!sameExactPatchRef(terminal.ref, bundle.terminal)) {
+            const store = new PackedPatches();
+            for (const revision of revisions) store.add(revisionContent(revision));
+            reading = await verifySparseBundle(await extractSparseClosure(terminal.ref, store));
+          }
+        }
       } catch (error) {
         throw new Error(
           "Cannot adopt Hub release; its publisher must republish for the installed Theory: " + String(error),
         );
       }
-      const contents = new Map(
-        current.patches.revisions.map((revision) => [revision.ref.digest, revisionContent(revision)]),
-      );
-      for (const revision of bundle.revisions) contents.set(revision.ref.digest, revisionContent(revision));
-      for (const revision of migrated) contents.set(revision.ref.digest, revisionContent(revision));
-      const personal = current.patches.revisions.find(({ ref }) => sameExactPatchRef(ref, current.manifest.personal));
-      if (!personal) throw new Error("Missing personal Patch");
+      // Anonymous adoption cannot establish ownership. Refuse before persisting qualified Mission
+      // targets that would stop resolving once this Profile learns its publisher namespace.
+      if (namespace === undefined) {
+        const edge = possibleOwnEdge(current, reading.graph);
+        if (edge !== undefined)
+          throw new Error(
+            `Cannot adopt Hub release anonymously: edge '${edge}' matches your Notebook.${publisherSignIn}`,
+          );
+      }
+      const blobs = await fetchReleaseBlobs(endpoint, headers, graph);
+      const adopted = reading.bundle.terminal;
+      const manifest = new Map(reading.bundle.manifests).get(adopted.digest);
+      if (!manifest) throw new Error("Missing Hub terminal manifest");
+      const personal = current.personal;
       const content: PatchContent = {
-        ...revisionContent(personal),
-        bases: [...personal.bases.filter((ref) => ref.identity !== adopted.ref.identity), adopted.ref],
+        ...personal,
+        bases: [...personal.bases.filter((ref) => ref.identity !== adopted.identity), adopted],
       };
-      const next = candidateRevision(personal.ref.identity, content);
-      contents.set(next.ref.digest, content);
-      resolvePatchBundle(bundleForRevision(next.ref, contents));
-      const suggestions = suggestedMissions(adopted, contents);
-      const existing = new Set(current.log.filter(isMissionRevision).map(({ mission }) => mission.id));
+      const suggestions = readReifiedMissions(manifest, reading.graph);
+      const candidate = await profile
+        .adopt({
+          prior: current.manifest.personal,
+          content,
+          bundles: reading.bundle === bundle ? [bundle] : [bundle, reading.bundle],
+          blobs,
+          namespace,
+        })
+        .catch((error: unknown) => {
+          if (!(error instanceof EdgeEndpointConflict)) throw error;
+          const signIn =
+            namespace === undefined && couldBeOwnLegacyRelease(current, error, reading.graph) ? publisherSignIn : "";
+          throw new Error("Cannot adopt Hub release: " + error.message + "." + signIn, { cause: error });
+        });
+      const node = (id: NodeId) => relativeNodeId(candidate.selection.aliases?.nodes ?? NO_NODE_ALIASES, id);
+      const existing = new Set<string>();
+      for (const entry of candidate.log) {
+        if (!isMissionRevision(entry)) continue;
+        const source = entry.mission.source;
+        if (source?.patch.identity === adopted.identity) existing.add(source.suggestionId);
+      }
       const selectedMissions: Mission[] = [];
-      for (const { mission, preselected } of suggestions) {
-        if (existing.has(mission.id)) continue;
+      for (const item of suggestions) {
+        if (existing.has(item.id)) continue;
         if (
           await confirm({
             kind: "hub.pull.mission",
             title: "Add the suggested Mission?",
-            description: mission.statement,
-            detail: { statement: mission.statement },
-            defaultAccepted: preselected,
+            description: item.statement,
+            detail: { statement: item.statement },
+            defaultAccepted: item.preselected === true,
           })
         )
-          selectedMissions.push(mission);
+          selectedMissions.push({
+            id: `mission-${randomUUID()}`,
+            statement: item.statement,
+            priority: 1,
+            targets: item.targetNodes.map((id) => ({ node: node(id), provenance: adopted })),
+            ...(item.guidance === undefined ? {} : { guidance: relocateGuidance(item.guidance, node) }),
+            ...(item.assessment === undefined ? {} : { assessment: relocateGuidance(item.assessment, node) }),
+            source: {
+              patch: bundle.terminal,
+              version,
+              suggestionId: item.id,
+              ...(item.origin === undefined ? {} : { origin: item.origin }),
+            },
+          });
       }
-      // Nothing touches the live head until every downloaded revision and blob verifies.
-      for (const bytes of blobs.values()) await profile.addBlob(bytes);
-      for (const revision of bundle.revisions)
-        await profile.addRevision(revision.ref.identity, revisionContent(revision));
-      for (const revision of migrated)
-        if (!revisions.has(exactPatchRefKey(revision.ref)))
-          await profile.addRevision(revision.ref.identity, revisionContent(revision));
-      await profile.setPersonal(await profile.addRevision(personal.ref.identity, content));
       for (const mission of selectedMissions) await createMission(mission);
-      return adopted.ref;
+      return adopted;
     },
     async signIn() {
       await (await HubAuth.open(resource, options)).signIn();
@@ -396,27 +560,36 @@ export function connectHub(
     async publish(input) {
       releasePrecedenceKey(input.version);
       const current = await profile.read();
-      const contents = new Map(
-        current.patches.revisions.map((revision) => [revision.ref.digest, revisionContent(revision)]),
-      );
-      const original = bundleForRevision(input.patch, contents);
-      const terminal = original.revisions.find(({ ref }) => sameExactPatchRef(ref, input.patch));
-      if (!terminal) throw new Error("Patch is not in this Profile");
+      if (!current.graph.patchOrder.some((ref) => sameExactPatchRef(ref, input.patch)))
+        throw new Error("Patch is not in this Profile");
+      const store = PackedPatches.fromFiles(await profile.files());
+      const terminal = store.content(input.patch);
+      const { graph } = sameExactPatchRef(input.patch, current.manifest.personal)
+        ? current
+        : await resolveSparsePatch(input.patch, store);
+      for (const base of graph.patchOrder) {
+        const manifest = store.manifests.get(base.digest);
+        if (
+          !sameExactPatchRef(base, input.patch) &&
+          manifest &&
+          PATCH_MISSIONS_PROPERTY in manifest.metadata.properties
+        )
+          throw new Error("Cannot publish a Patch with private Mission pointers in a pinned base");
+      }
+      const { metadata } = reifyProfileMissions(terminal, current.log, graph, { missionIds: input.missions ?? [] });
       const packaged: PatchContent = {
-        ...revisionContent(terminal),
+        ...terminal,
         metadata: {
-          ...terminal.metadata,
+          ...metadata,
           properties: {
-            ...terminal.metadata.properties,
+            ...metadata.properties,
             "patch:title": input.title,
             ...(input.description === undefined ? {} : { "patch:description": input.description }),
           },
         },
       };
-      const ref = candidateRevision(input.patch.identity, packaged).ref;
-      contents.set(ref.digest, packaged);
-      const bundle = bundleForRevision(ref, contents);
-      resolvePatchBundle(bundle);
+      const ref = { identity: input.patch.identity, digest: store.add(packaged) };
+      const bundle = await extractSparseClosure(ref, store, captureReading);
       if (
         !(await confirm({
           kind: "hub.publish",
@@ -433,11 +606,15 @@ export function connectHub(
       if (!title) throw new Error("A shared Mission needs a title");
       const visibility = input.visibility ?? "unlisted";
       const current = await profile.read();
-      const mission = current.log
-        .filter(isMissionRevision)
-        .findLast((entry) => entry.mission.id === input.mission)?.mission;
-      if (!mission) throw new Error("Unknown Mission");
-      const { bundle, skills } = missionBundle(current.patches, mission, title);
+      const revision = latestMissionRevision(current.log, input.mission);
+      if (!revision) throw new Error("Unknown Mission");
+      const { entry, position } = revision;
+      const { mission } = entry;
+      const { bundle, skills } = await missionBundle(current, mission, title, {
+        missionId: mission.id,
+        logEntryId: entry.id,
+        logPosition: position,
+      });
       if (
         !(await confirm({
           kind: "hub.share",
@@ -485,7 +662,7 @@ export function connectHub(
         const download = await call<{ url: string }>("export_profile", {});
         return new Uint8Array(await (await fetched(download.url)).arrayBuffer());
       });
-      const imported = validate(unpack(archive, theories), theories);
+      const imported = await validate(await unpack(archive, theories), theories);
       const backup = profile.dir + ".backup-" + randomUUID();
       if (
         !(await confirm({

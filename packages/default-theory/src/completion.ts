@@ -5,7 +5,7 @@ import {
   type Observation,
   type ObservationId,
 } from "@mmon-co/ncept-core/observations";
-import { isMaterialMeta, isNodeId, type NodeId } from "@mmon-co/ncept-core/patch";
+import { isMaterialMeta, isNodeId, materialKey, type NodeId } from "@mmon-co/ncept-core/patch";
 import type { Claim, CompletionOutcome, Demonstration } from "./state.js";
 
 export type Json = null | boolean | number | string | readonly Json[] | { readonly [key: string]: Json };
@@ -60,6 +60,28 @@ export function validateCompletion(
   },
   path = COMPLETION_PROPERTY,
 ): asserts value is Completion {
+  checkCompletion(value, path, {
+    node: (id) => graph.nodes.some((node) => node.id === id),
+    material: (playground, id) => graph.materials.some((m) => m.playground === playground && m.id === id),
+  });
+}
+
+/** Check the predicate shape and collect the exact graph entities it needs. */
+export function completionReferences(value: unknown, path = COMPLETION_PROPERTY) {
+  const nodes = new Set<NodeId>();
+  const materials = new Set<string>();
+  checkCompletion(value, path, {
+    node: (id) => !!nodes.add(id),
+    material: (playground, id) => !!materials.add(materialKey({ playground, id })),
+  });
+  return { nodes, materials };
+}
+
+function checkCompletion(
+  value: unknown,
+  path: string,
+  has: { node: (id: NodeId) => boolean; material: (playground: string, id: string) => boolean },
+): void {
   function fail(at: string, message: string): never {
     throw new Error(at + ": " + message);
   }
@@ -103,7 +125,7 @@ export function validateCompletion(
           valid = ["demonstration", "claim", "completion"].some((value) => value === is);
           break;
         case "node":
-          valid = is === "self" || (isNodeId(is) && graph.nodes.some(({ id }) => id === is));
+          valid = is === "self" || (isNodeId(is) && has.node(is));
           break;
         case "at":
           valid = isObservationTimestamp(is);
@@ -126,10 +148,7 @@ export function validateCompletion(
           break; // any bounded JSON value; owned by the Playground
         case "material":
           shape(is, ["playground", "id"], at + ".is");
-          valid =
-            typeof is.playground === "string" &&
-            typeof is.id === "string" &&
-            graph.materials.some((material) => material.playground === is.playground && material.id === is.id);
+          valid = typeof is.playground === "string" && typeof is.id === "string" && has.material(is.playground, is.id);
           break;
         case "item":
         case "playground":

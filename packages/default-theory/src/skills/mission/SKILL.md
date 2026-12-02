@@ -9,7 +9,7 @@ Frame a demonstrable goal the learner wants directly, with a View of how to get 
 
 1. **Read existing Missions.** A moved goal revises its Mission; an unwanted one is retired; only an unrelated goal starts a new Mission.
 
-2. **Research the goal on the Hub and the web.** Survey high-level approaches, reading only what you don't already know. If a Hub template fits this learner's approach as well as charting from scratch, explain what it covers and how it differs, and propose charting from it.
+2. **Research the goal on the Hub and the web.** Search pinned Patches and the public Hub. Compare promising outlines' targets and approaches. Explain the fit and propose starting a matching Mission as written, or charting from a useful template. Survey other approaches on the web as needed.
 
 3. **Interview the learner maieutically.** Raise approaches and blind spots; let the learner decide what they want. Bring what they haven't seen: materials, pedagogy, lines of thought. Disagree where it helps them find the aim and the means.
 
@@ -20,4 +20,4 @@ Frame a demonstrable goal the learner wants directly, with a View of how to get 
    - pedagogical preferences informed by what has worked or failed for them, and how much say they want over method changes
    - whether they want capabilities checked on their real work rather than exercises—if so, settle what work and what standard
 
-4. **Backbrief, propose, and move to charting.** Backbrief and propose. Save preferences and context in teaching guidance, agreed real work and standards in assessment guidance. For a self-charted Mission, write the method as a conjecture in teaching guidance: what it is, its source and what on the measure counts against it. From an adopted Patch, carry its author's method without a conjecture. Chart after acceptance.
+4. **Backbrief, propose, and chart.** Save preferences and context in teaching guidance, agreed real work and standards in assessment guidance (overriding generic criteria). For a self-charted Mission, state the method, its source and what on the measure counts against it in teaching guidance. An adopted Patch carries its author's method without a conjecture. Chart after acceptance.

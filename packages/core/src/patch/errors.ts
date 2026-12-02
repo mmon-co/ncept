@@ -1,4 +1,4 @@
-import type { ExactPatchRef, Material } from "./model.js";
+import type { ExactPatchRef, Material, StructureEdge } from "./model.js";
 
 export type PatchCompileErrorCode =
   | "invalid-bundle"
@@ -31,6 +31,18 @@ export class PatchCompileError extends Error {
     readonly material?: Material,
   ) {
     super(message);
+  }
+}
+
+/** A backing-store refusal bypasses variant content fallback. */
+export class SparsePatchStoreError extends Error {}
+
+export class EdgeEndpointConflict extends PatchCompileError {
+  constructor(
+    readonly first: StructureEdge,
+    readonly other: StructureEdge,
+  ) {
+    super("incompatible-contribution", `edge '${first.id}' cannot change endpoints`);
   }
 }
 
