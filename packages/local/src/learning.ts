@@ -5,6 +5,7 @@ import {
   isRunPastEntry,
   isRunRetirement,
   lessonHere,
+  lessonPosition,
   nodeCascadedProperty,
   readMissionPath,
   readMissionRun,
@@ -251,6 +252,7 @@ function lessonAtEntry<S>(
     name: lesson.name ?? lesson.nodes.map(label).join(", "),
     section: { number: section.number, milestone: section.milestone, name: label(section.milestone) },
     nodes: lesson.nodes,
+    position: lessonPosition(reading.path, lesson.number),
   };
 }
 
@@ -830,6 +832,7 @@ export class LearningHost<S> {
       missions: readings.map(({ mission, run, next }) => ({
         id: mission.id,
         statement: mission.statement,
+        ...(mission.plan === undefined ? {} : { plan: mission.plan }),
         change:
           view.profile.log.filter(isMissionRevision).findLast((entry) => entry.mission.id === mission.id)?.id ??
           mission.id,

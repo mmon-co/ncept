@@ -57,9 +57,11 @@ async function demonstrate(setup: HostChatSetup) {
 test("a goal switches to a Lesson, records a demonstration, and the next Session reads it", async () => {
   setSystemTime(new Date("2026-11-07T12:00:00Z"));
   const { host, dir, ref } = await seeded();
+  const plan = "Combine small sets before using written sums.";
   const mission: Mission = {
     id: "addition",
     statement: "Add integers",
+    plan,
     priority: 1,
     targets: [{ node: "node-addition", provenance: ref }],
   };
@@ -67,6 +69,7 @@ test("a goal switches to a Lesson, records a demonstration, and the next Session
   const goal = await host.sessions.open({ mode: "charting", entry: { kind: "goal", text: "Learn addition" } });
   const chart = await host.sessions.turn(goal, {});
   expect(chart.tools.some(({ name }) => name === "record_demonstration")).toBe(false);
+  expect(chart.context).not.toContain(plan);
   const switched = await tool(chart, "propose").run({
     op: "mode",
     input: {
@@ -78,6 +81,14 @@ test("a goal switches to a Lesson, records a demonstration, and the next Session
   if (!switched.switch) throw new Error("No mode switch");
   const lesson = await host.sessions.open(switched.switch);
   const setup = await host.sessions.turn(lesson, {});
+  const opening = /^Lesson opening facts: (.+)$/m.exec(setup.context ?? "")?.[1];
+  if (opening === undefined) throw new Error("Missing Lesson opening facts");
+  expect(JSON.parse(opening)).toMatchObject({
+    plan,
+    lesson: { number: 1, of: 1 },
+    section: { number: 1, of: 1, name: "Add integers" },
+    arc: [{ node: "node-addition", cleared: false, current: true }],
+  });
   await demonstrate(setup);
   await host.profile.writeSession(
     lesson.surface,

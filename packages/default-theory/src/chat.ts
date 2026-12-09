@@ -200,7 +200,7 @@ function tutorOpening(ctx: ChatContext<DefaultState>): string | undefined {
       ctx.graph,
       nodes,
       ctx.missions?.find(({ id }) => id === here.mission.id),
-      here.section.milestone,
+      here,
     );
   return [
     "Initial tutor-led turn (host context, not learner speech). " +
@@ -274,11 +274,15 @@ function* setup(
   for (const node of ctx.about)
     if (!ctx.graph.nodes.some(({ id }) => id === node)) throw new Error(`Missing Node ${node}`);
   const { here, ...progress } = ctx.lesson ?? {};
+  const { position: _position, ...lesson } = here ?? {};
   const prompt = tutorSystemPrompt(mode);
   const { documents, candidates } = documentListing(ctx);
   const offered = linkedDocuments(ctx, documents, ctx.tutorMessages ?? []);
   const retention = dueNodes(ctx);
-  const missions = ctx.missions?.map(({ clearedLessonNodes: _clearedLessonNodes, ...mission }) => mission);
+  const missions = ctx.missions?.map(({ clearedLessonNodes: _clearedLessonNodes, plan: _plan, ...mission }) => mission);
+  const entry = ctx.entry;
+  const missionId = entry?.kind === "checkpoint" ? entry.missionId : entry?.kind === "mission" ? entry.id : undefined;
+  const plan = here === undefined ? ctx.missions?.find(({ id }) => id === missionId)?.plan : undefined;
   return {
     prompt,
     context: [
@@ -295,12 +299,13 @@ function* setup(
         : "This Session is attached to no Nodes; name Nodes explicitly where a tool needs them.",
       ...(ctx.entry === undefined ? [] : [`Session opening (host-resolved facts):\n${JSON.stringify(ctx.entry)}`]),
       ...(missions?.length ? [`Current Missions (context data):\n${JSON.stringify(missions)}`] : []),
+      plan === undefined ? undefined : `Active Mission plan (learner-facing prose):\n${JSON.stringify(plan)}`,
       retention.length ? `Due and fading Nodes (most overdue first):\n${JSON.stringify(retention)}` : undefined,
       ...(here === undefined
         ? []
         : [
             `Current Lesson progress (current theory reading):\n${JSON.stringify({
-              lesson: here,
+              lesson,
               guidance: lessonGuidance(ctx.graph, here.nodes),
               ...progress,
               completion: here.nodes.map((node) => ({
