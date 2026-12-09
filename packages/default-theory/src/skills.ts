@@ -82,7 +82,9 @@ export function builtSkillBundles(): readonly BuiltSkillBundle[] {
 
 /** The always-loaded tier: the base unit and the current mode's flat Skill index. */
 export function tutorSystemPrompt(mode?: string): string {
-  const base = sources["base.md"].trim();
+  const base = [sources["base.md"], ...(mode === "lesson" ? [sources["lesson-base.md"]] : [])]
+    .map((part) => part.trim())
+    .join("\n\n");
   const index = skillsForMode(mode).map((meta) => `- **${meta.name}**: ${meta.description}`);
   return `${base}\n\n## Skills\n\nA Skill is how to conduct one activity. Load its body with the \`skill\` tool when its description fits what is happening.\n\n${index.join("\n")}`;
 }
