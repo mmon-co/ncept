@@ -38,15 +38,27 @@ export function prepareEstimate(
   return theory.prepareEstimate?.(context) ?? ((lessons: readonly Lesson[]) => theory.estimate(context, lessons));
 }
 
-/** Numbers count cleared lessons too. Numbering is structural; progress, whole-scope costs and
- * repeated-Node deduplication belong to the theory. */
-export function readMissionPath(path: MissionPath, theory: PathTheory, context: EstimateContext): MissionPathReading {
+/** Numbering is structural and includes cleared Lessons. The Theory estimates costs and supplies
+ * progress unless the host supplies Nodes for Lesson clearance. */
+export function readMissionPath(
+  path: MissionPath,
+  theory: PathTheory,
+  context: EstimateContext,
+  clearedLessonNodes?: readonly NodeId[],
+): MissionPathReading {
   let number = 0;
-  const progress = theory.progress(
-    context.graph,
-    context.projection,
-    path.sections.flatMap(({ lessons }) => lessons.flatMap(({ nodes }) => nodes)),
-  );
+  const progress =
+    clearedLessonNodes === undefined
+      ? theory.progress(
+          context.graph,
+          context.projection,
+          path.sections.flatMap(({ lessons }) => lessons.flatMap(({ nodes }) => nodes)),
+        )
+      : undefined;
+  const cleared = (id: NodeId) =>
+    clearedLessonNodes !== undefined
+      ? clearedLessonNodes.includes(id)
+      : progress?.[id] !== undefined && progress[id].status !== "open";
   const estimateScope = prepareEstimate(theory, context);
   const estimate = estimateScope(path.sections.flatMap(({ lessons }) => lessons));
   return {
@@ -57,9 +69,7 @@ export function readMissionPath(path: MissionPath, theory: PathTheory, context: 
       lessons: section.lessons.map((lesson) => ({
         ...lesson,
         number: lesson.numbered ? ++number : number + (lesson.numberOffset ?? 0),
-        cleared:
-          isNumberedStop(lesson) &&
-          lesson.nodes.every((id) => progress[id]?.status !== "open" && progress[id] !== undefined),
+        cleared: isNumberedStop(lesson) && lesson.nodes.every(cleared),
         minutes: estimateScope([lesson]).minutes,
       })),
       minutesLeft: estimateScope(section.lessons).minutes,

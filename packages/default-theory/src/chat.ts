@@ -278,6 +278,7 @@ function* setup(
   const { documents, candidates } = documentListing(ctx);
   const offered = linkedDocuments(ctx, documents, ctx.tutorMessages ?? []);
   const retention = dueNodes(ctx);
+  const missions = ctx.missions?.map(({ clearedLessonNodes: _clearedLessonNodes, ...mission }) => mission);
   return {
     prompt,
     context: [
@@ -293,7 +294,7 @@ function* setup(
         ? `This Session is attached to ${ctx.about.join(", ")}. Current Node memory (other Sessions' spans and Records; use the memory tool for more):\n\n${scopedMemory(ctx) || "(none)"}`
         : "This Session is attached to no Nodes; name Nodes explicitly where a tool needs them.",
       ...(ctx.entry === undefined ? [] : [`Session opening (host-resolved facts):\n${JSON.stringify(ctx.entry)}`]),
-      ...(ctx.missions?.length ? [`Current Missions (context data):\n${JSON.stringify(ctx.missions)}`] : []),
+      ...(missions?.length ? [`Current Missions (context data):\n${JSON.stringify(missions)}`] : []),
       retention.length ? `Due and fading Nodes (most overdue first):\n${JSON.stringify(retention)}` : undefined,
       ...(here === undefined
         ? []
