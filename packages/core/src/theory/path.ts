@@ -30,11 +30,11 @@ export function lessonHere(
 }
 export function lessonPosition(reading: MissionPathReading, current: number): LessonPosition {
   let previousCleared: LessonPosition["previousCleared"];
-  const sections = reading.sections.map(({ milestone, lessons }) => {
+  const sections = reading.sections.map(({ number: section, milestone, lessons }) => {
     const numbered = lessons.filter(isNumberedStop);
     for (const { number, name, nodes, cleared } of numbered)
       if (cleared && number < current) previousCleared = { number, ...(name === undefined ? {} : { name }), nodes };
-    return { milestone, cleared: numbered.every(({ cleared }) => cleared) };
+    return { number: section, milestone, cleared: numbered.every(({ cleared }) => cleared) };
   });
   return { sections, ...(previousCleared === undefined ? {} : { previousCleared }) };
 }

@@ -30,7 +30,8 @@ export function lessonOpening(
   const milestone = here?.section.milestone;
   const description =
     milestone === undefined ? undefined : nodeCascadedProperty(graph, milestone, NODE_DESCRIPTION_PROPERTY);
-  const arc = here?.position?.sections.map(({ milestone: node, cleared }) => ({
+  const arc = here?.position?.sections.map(({ number, milestone: node, cleared }) => ({
+    number,
     ...label(node),
     cleared,
     current: node === milestone,
@@ -38,7 +39,7 @@ export function lessonOpening(
   const previous = here?.position?.previousCleared;
   const previousCleared = previous && {
     number: previous.number,
-    name: previous.name ?? previous.nodes.map((node) => label(node).label).join(" · "),
+    name: previous.name ?? previous.nodes.map((node) => label(node).label).join(", "),
   };
   return {
     instruction:
@@ -60,7 +61,8 @@ export function lessonOpening(
             lesson: { number: here.number, of: here.of, name: here.name },
             section: {
               ...here.section,
-              ...(arc === undefined ? {} : { of: arc.length }),
+              // Milestone 0 (what the learner already had) is numbered 0, so the last number counts the rest.
+              ...(arc === undefined ? {} : { of: arc.at(-1)?.number ?? 0 }),
               ...(typeof description === "string" ? { description } : {}),
             },
             ...(arc === undefined ? {} : { arc }),

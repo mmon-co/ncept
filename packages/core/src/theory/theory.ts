@@ -167,7 +167,7 @@ export type CurrentLesson = Readonly<{
 }>;
 /** The structural route around the current Lesson, without estimates or upcoming work. */
 export type LessonPosition = Readonly<{
-  sections: readonly Readonly<{ milestone: NodeId; cleared: boolean }>[];
+  sections: readonly Readonly<{ number: number; milestone: NodeId; cleared: boolean }>[];
   previousCleared?: Pick<LessonReading, "number" | "name" | "nodes">;
 }>;
 export type LessonNodeReading = Readonly<{
