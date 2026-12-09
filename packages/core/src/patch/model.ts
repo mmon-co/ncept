@@ -328,6 +328,7 @@ export interface SelectedGraph extends ResolvedGraph {}
 export interface VisualNode {
   readonly id: NodeId;
   readonly label: string;
+  readonly description?: string;
   readonly groupId: PatchId;
   readonly rank: number;
   readonly tags: readonly Tag[];
