@@ -345,6 +345,11 @@ export function hostTools<S>(
               {
                 id: string,
                 statement: string,
+                plan: {
+                  type: ["string", "null"],
+                  pattern: "\\S",
+                  description: "Learner-facing Mission plan in Markdown. Omit on revision to keep it; null clears it.",
+                },
                 targets: {
                   type: "array",
                   items: schema(
@@ -419,13 +424,16 @@ export function hostTools<S>(
           return ref;
         };
       } else if (op === "mission") {
-        if (!isMission(input.mission))
+        const { plan: submittedPlan, ...definition } = args(input.mission);
+        const existing = (await host.missionReadings()).find(({ mission }) => mission.id === definition.id);
+        const plan = submittedPlan === undefined ? existing?.mission.plan : submittedPlan;
+        const mission = { ...definition, ...(plan == null ? {} : { plan }) };
+        if (!isMission(mission))
           throw new Error(
-            "input.mission must be a Core Mission (id, statement, targets:[{node,provenance:{identity,digest}}], priority:number)",
+            "input.mission must be a Core Mission (id, statement, targets:[{node,provenance:{identity,digest}}], priority:number, optional nonblank plan)",
           );
-        const mission = input.mission;
-        const existing = (await host.missionReadings()).some((reading) => reading.mission.id === mission.id);
-        apply = () => host.reviseMission(mission, !existing);
+        detail = { ...input, mission };
+        apply = () => host.reviseMission(mission, existing === undefined);
       } else if (op === "preferences") {
         const preferences = text(input.text, "preferences text");
         apply = async () =>

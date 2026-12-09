@@ -523,7 +523,7 @@ export const defaultInstrumentTools = [
     "mission",
     "Effective Missions, revisions and resolved scopes. Each run shows its active Session, open asides, recent past and next stops; the path shows numbered lesson sections, cleared stops and estimated minutes left. A due check-in is a charting Session to reflect and refine the next section.",
     (ctx, scope) =>
-      missionFacts(ctx, scope).map(({ clearedLessonNodes, ...mission }) => ({
+      missionFacts(ctx, scope).map(({ clearedLessonNodes, plan: _plan, ...mission }) => ({
         ...mission,
         path: readMissionPath(
           pathDefault({

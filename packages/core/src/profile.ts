@@ -24,6 +24,12 @@ export interface Mission {
   readonly statement: string;
   readonly guidance?: readonly GuidanceEntry[];
   readonly assessment?: readonly GuidanceEntry[];
+  /**
+   * Learner-facing Markdown recording the intent of the Mission's graph at architecture grain: the
+   * method, the coarse milestone order and why, what is credited or left out, how progress is checked.
+   * The host derives lesson numbers and durations from the path; drift from the graph is a cue to revise.
+   */
+  readonly plan?: string;
   readonly targets: readonly { readonly node: NodeId; readonly provenance: ExactPatchRef }[];
   readonly priority: number;
   readonly source?: MissionSource;
@@ -73,6 +79,10 @@ function object(value: unknown): value is Record<string, unknown> {
 function text(value: unknown): value is string {
   return typeof value === "string" && value.length > 0;
 }
+/** A Mission plan is non-blank Markdown. */
+export function isMissionPlan(value: unknown): value is string {
+  return typeof value === "string" && value.trim() !== "";
+}
 
 export function isReifiedMissionOrigin(value: unknown): value is ReifiedMissionOrigin {
   return (
@@ -106,6 +116,7 @@ export function isMission(value: unknown): value is Mission {
     text(value.statement) &&
     (value.guidance === undefined || isGuidanceEntries(value.guidance)) &&
     (value.assessment === undefined || isGuidanceEntries(value.assessment)) &&
+    (value.plan === undefined || isMissionPlan(value.plan)) &&
     Array.isArray(value.targets) &&
     value.targets.every(
       (target: unknown) => object(target) && isNodeId(target.node) && isExactPatchRef(target.provenance),

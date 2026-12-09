@@ -13,16 +13,16 @@ Resolve dependencies from the settled Mission. For a Patch, chart for a typical 
 
 3. **Choose milestones.** Pick a few milestones marking sections toward the targets:
    - Each is a whole, useful performance. Start where the learner can do the real thing soonest.
-   - Mark each section's closing Node `milestone: true` and give its criterion a ladder of simpler conditions down to the lowest viable whole task.
+   - Mark each section's closing Node `milestone: true`, describe what the learner will be able to do in its `description`, and give its criterion a ladder of simpler conditions down to the lowest viable whole task.
    - World-dependent outcomes (such as a stranger paying) suit milestones; a miss leads to re-charting at its check-in.
    - For a conjectured method, name its measure in assessment guidance: observations on the next unmet milestone Node, with a metric where useful.
    - Milestone 0 holds what the learner says they already know or did, quoting their words as claims.
 
 4. **Elaborate the first section.** Work back into checkable prerequisites. Load `records` before drafting. Give each elaborated Node a `criterion` and `pedagogy:completion` (metadata set in `operations`): strict at milestones (full conditions), loose elsewhere. Leave later sections coarse (`elaborate: true`) for their preceding check-in.
 
-5. **Draft** with `edit_graph_draft`: batch `nodes`, `edges`, `tags` and `targets` in dependency order. Use ordered `operations` for metadata, retractions, base masks and claims.
+5. **Draft** with `edit_graph_draft`: batch `nodes`, `edges`, `tags` and `targets` in dependency order. Give leaf Nodes a `description` where a concrete detail helps the learner. Use ordered `operations` for metadata, retractions, base masks and claims.
 
-6. **Propose** the valid draft as a Mission or revision when setting Mission targets, or a graph diff when they don't change (content for others carries no claims). Don't write a syllabus; the theory derives the path.
+6. **Propose** the valid draft as a Mission or revision when setting targets or changing its `plan`; otherwise propose a graph diff (content for others carries no claims). Write the charted Mission's `plan` in plain, concise Markdown for the learner: the method and its actual prior art, the order of milestones and why, what gets credit without Lessons, what's left out, and how progress is checked. Leave Lesson numbers and minutes to the host. Give a brief conversational lead-in before proposing the Mission or revision.
 
 ## The graph
 

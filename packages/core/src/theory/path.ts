@@ -1,4 +1,4 @@
-import type { Lesson, MissionPath, Theory, EstimateContext } from "./theory.js";
+import type { Lesson, LessonPosition, MissionPath, Theory, EstimateContext } from "./theory.js";
 import type { NodeId } from "../patch/index.js";
 /** Number is a future address, independent of Session attachment order. */
 export type LessonReading = Lesson & Readonly<{ number: number; cleared: boolean; minutes?: number }>;
@@ -28,6 +28,17 @@ export function lessonHere(
     for (const lesson of section.lessons) if (isNumberedStop(lesson) && !lesson.cleared) return { lesson, section };
   return undefined;
 }
+export function lessonPosition(reading: MissionPathReading, current: number): LessonPosition {
+  let previousCleared: LessonPosition["previousCleared"];
+  const sections = reading.sections.map(({ number: section, milestone, lessons }) => {
+    const numbered = lessons.filter(isNumberedStop);
+    for (const { number, name, nodes, cleared } of numbered)
+      if (cleared && number < current) previousCleared = { number, ...(name === undefined ? {} : { name }), nodes };
+    return { number: section, milestone, cleared: numbered.every(({ cleared }) => cleared) };
+  });
+  return { sections, ...(previousCleared === undefined ? {} : { previousCleared }) };
+}
+
 export type PathTheory = Pick<Theory<unknown>, "progress" | "estimate" | "prepareEstimate">;
 
 /** Keep each scope independent, including for custom theories without preparation. */
