@@ -240,6 +240,7 @@ export function reifyProfileMissions(
     missions.push({
       id: missionId,
       statement: mission.statement,
+      ...(mission.plan === undefined ? {} : { plan: mission.plan }),
       shortName: mission.statement,
       targetNodes: mission.targets.map((target) => node(target.node)),
       ...(mission.guidance === undefined ? {} : { guidance: relocateGuidance(mission.guidance, node) }),
