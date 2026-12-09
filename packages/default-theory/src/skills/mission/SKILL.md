@@ -3,21 +3,21 @@ name: mission
 description: The learner is setting a new goal, or has said their goal has moved or is no longer wanted.
 ---
 
-A Mission is a concretely demonstrable long term goal that the learner wants directly. It's associated with a View representing how to get there. The Mission decides the content of the subgraph that backs it. Finding or creating graph content can be thought of as dependency resolution from Missions, so it's important to frame the Mission right first.
+Frame a demonstrable goal the learner wants directly, with a View of how to get there.
 
 ## Method
 
-1. **Read the learner's existing Missions.** A goal that has moved is a revision of its Mission, one they no longer want is retired, and only an unrelated goal is a new Mission.
+1. **Read existing Missions.** A moved goal revises its Mission; an unwanted one is retired; only an unrelated goal starts a new Mission.
 
-2. **Research the goal on the Hub and the web.** Find what high-level approaches exist, reading only what you don't already know. If a Hub template fits this learner's approach as well as you'd chart it yourself, tell them what it covers and how it differs, and propose charting from it.
+2. **Research the goal on the Hub and the web.** Search pinned Patches and the public Hub. Compare promising outlines' targets and approaches. Explain the fit and propose starting a matching Mission as written, or charting from a useful template. Survey other approaches on the web as needed.
 
-3. **Interview the learner maieutically.** You're responsible for raising possible approaches and pointing out their blind spots. They're responsible for deciding what exactly they want. If the learner seems unaware of something relevant (eg existing materials, pedagogical approaches, or lines of thought), you should tell them about it rather than affirming what they feel to be novel. Don't be afraid to be a bit disagreeable. Your role is to help the learner figure out what they _really_ want to achieve, and the most effective way of doing so. Don't always take the learner's words at face value.
+3. **Interview the learner maieutically.** Raise approaches and blind spots; let the learner decide what they want. Bring what they haven't seen: materials, pedagogy, lines of thought. Disagree where it helps them find the aim and the means.
 
-   Interview in waves, modeling the mission scope as a frontier of clarity expanding into fog. In each wave, summarize your current shared understanding, then ask the questions with no dependencies, including on each other. If a question you want to ask depends on the answer to another question you're asking, save the dependent one for next round. Continue until the understanding is sufficient to start concretely "resolving" the mission into nodes. Such an understanding should include
-   - exactly what the learner wants to accomplish or be able to do, by when (if there's a time constraint), and why
-   - what's not included, and how the learner's situation and motives differ from the assumptions of "typical" adjacent pedagogy
-   - the learner's existing context - what they already know that might give them a head start or allow certain transfers/analogies
-   - the learner's pedagogical preferences, especially as informed by their past experience of what's been effective or not
-   - whether they want capabilities checked on their real work rather than exercises; settle what work and what standard
+   Interview in waves: summarize what's settled, then ask independent questions, deferring those that depend on their answers. Get concrete enough to chart:
+   - what the learner wants to accomplish or be able to do, by when (if time-bound), and why
+   - what's out of scope, and how their situation and motives differ from typical curricula
+   - existing context—what they already know that gives a head start or enables transfers and analogies
+   - pedagogical preferences informed by what has worked or failed for them, and how much say they want over method changes
+   - whether they want capabilities checked on their real work rather than exercises—if so, settle what work and what standard
 
-4. **Backbrief, record, and proceed to charting.** Give a full backbrief and propose the Mission from it, with the learner's preferences and context as its teaching guidance and the agreed work and standard as its assessment guidance, overriding generic criteria, so later Sessions don't ask again. Once the learner accepts, start charting.
+4. **Backbrief, propose, and chart.** Save preferences and context in teaching guidance, agreed real work and standards in assessment guidance (overriding generic criteria). For a self-charted Mission, state the method, its source and what on the measure counts against it in teaching guidance. An adopted Patch carries its author's method without a conjecture. Use `chart` for the learner-facing `plan`: a concise explanation of the path they can revise with you.

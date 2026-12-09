@@ -1,21 +1,24 @@
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import {
-  applyGraphDiff,
   attachmentDigest,
-  compileGraphDiff,
+  compileSparseGraphDiff,
   composePatch,
+  graphDraftOperationKey,
   isMaterialMeta,
   isMission,
   isNodeId,
+  NO_NODE_ALIASES,
+  notebookBaseSelection,
   nodeCascadedProperty,
   parseGraphQuery,
-  revisionContent,
   projectVisualGraph,
   sameExactPatchRef,
   selectGraph,
   tagIndex,
   type ExactPatchRef,
+  type GraphDraftBatch,
+  type SemanticOperation,
   type HostCapability,
   type JsonSchema,
   type Material,
@@ -24,11 +27,12 @@ import {
   type Skill,
 } from "@mmon-co/ncept-core";
 import type { HostTool, HostToolResult, ModeSwitch } from "./host.js";
+import { PackedPatches } from "./packed.js";
 import type { LearningHost } from "./learning.js";
 import { localPayload, platform, sessionStates, transcript, type LocalSession } from "./runtime.js";
 import { mechanics } from "./mechanics.js";
 import { object } from "./sessions.js";
-import { citations, exactRef, metadataProperties, modeEntry, operations, strings } from "./inputs.js";
+import { citations, ENTRY_KINDS, exactRef, metadataProperties, modeEntry, operations, strings } from "./inputs.js";
 
 function args(value: unknown): Record<string, unknown> {
   if (!object(value)) throw new Error("Expected an object");
@@ -53,7 +57,7 @@ const graphProperties = {
   operations: {
     type: "array",
     description:
-      'Core operations use kind, not op. Create a Node with {"kind":"add-node","node":{"id":"node-example"}}; its label and criterion are separate: {"kind":"add-metadata-set","metadataSet":{"id":"metadata-example","subjects":[{"kind":"node","id":"node-example"}],"properties":{"display:label":"Example","pedagogy:criterion":"Observable success","pedagogy:knowledge-type":"conceptual"}}}. A prerequisite edge is {"kind":"add-edge","edge":{"id":"edge-example","from":"node-prerequisite","to":"node-example"}}. Other kinds: define-tag {tag:{name,nodes,edges,metadataSets}}, add-material/edit-material {material:{playground,type,id,about,content:{kind:"blob",hash,mediaType},meta}}, remove-material {playground,id}, mask-contribution {mask:{source:{identity,digest},operationIndex,entity:{kind,id},property?}}. Prefer the material tool for local files. Metadata properties belong to metadata sets, never directly on Nodes.',
+      "Core Patch operations using kind (add-node, add-edge, add-metadata-set, define-tag, mask-contribution, add-material/edit-material/remove-material). Metadata lives in metadata sets, not on Nodes; prefer the material tool for local files.",
     items: { type: "object" },
   },
   targets: nodeList,
@@ -94,17 +98,41 @@ async function acceptContent<S>(
   ]);
   return to;
 }
-function graphDiff<S>(host: LearningHost<S>, input: Record<string, unknown>, session: LocalSession) {
+function putBatch(previous: readonly SemanticOperation[], puts: readonly SemanticOperation[]) {
+  const indexed = new Map<string | SemanticOperation | number, SemanticOperation>();
+  for (const [i, operation] of previous.entries()) indexed.set(graphDraftOperationKey(operation) ?? i, operation);
+  for (const operation of puts) indexed.set(graphDraftOperationKey(operation) ?? operation, operation);
+  return [...indexed.values()];
+}
+
+function graphDiff<S>(
+  host: LearningHost<S>,
+  input: Record<string, unknown>,
+  session: LocalSession,
+  batch?: GraphDraftBatch,
+) {
   return host.runtime.snapshot().then(async (view) => {
-    if (!Array.isArray(input.operations)) throw new Error("Expected graph operations");
-    const compiled = compileGraphDiff(
-      view.bundle,
-      operations(input.operations),
-      input.targets === undefined ? session.about : nodes(input.targets),
-      citations(input.citations),
-      input.retractions === undefined ? [] : strings(input.retractions),
+    const draft = batch && host.drafts.get(session.id);
+    const previous = draft && draft.base === view.graph.terminal.digest ? draft.edits : undefined;
+    const typed = batch?.compile(input, view.graph, previous?.operations ?? []);
+    if (!typed && !Array.isArray(input.operations)) throw new Error("Expected graph operations");
+    const ordered = typed && input.operations === undefined ? [] : operations(input.operations);
+    const edits = {
+      operations: typed ? putBatch(previous?.operations ?? [], [...typed.operations, ...ordered]) : ordered,
+      targets:
+        typed?.targets ?? (input.targets === undefined ? (previous?.targets ?? session.about) : nodes(input.targets)),
+      citations: input.citations === undefined ? (previous?.citations ?? []) : citations(input.citations),
+      retractions: input.retractions === undefined ? (previous?.retractions ?? []) : strings(input.retractions),
+    };
+    const compiled = await compileSparseGraphDiff(
+      { terminal: view.bundle.terminal, store: PackedPatches.fromFiles(await host.runtime.profile.files()) },
+      edits.operations,
+      edits.targets,
+      edits.citations,
+      edits.retractions,
+      notebookBaseSelection(view.personal.bases, NO_NODE_ALIASES),
     );
-    return { view, compiled, content: applyGraphDiff(await host.runtime.content(), compiled) };
+    return { view, compiled, edits, content: compiled.content };
   });
 }
 function page(items: readonly unknown[], input: Record<string, unknown>) {
@@ -125,6 +153,7 @@ export function hostTools<S>(
   capabilities: readonly HostCapability[],
   skills: readonly Skill[],
   metadataKeys: readonly string[],
+  batch?: GraphDraftBatch,
 ): readonly HostTool[] {
   const tools: HostTool[] = [];
   function mount(
@@ -140,7 +169,7 @@ export function hostTools<S>(
       run: (raw) =>
         host.serial(async () => {
           const session = await host.current(opened);
-          if (session.closed || session.mode !== opened.mode)
+          if (session.closed || session.closing || session.mode !== opened.mode)
             throw new Error("Tool belongs to an inactive Session mode");
           const result = await run(args(raw), session);
           if (!object(result.content) || result.content.status !== "refused") {
@@ -241,7 +270,8 @@ export function hostTools<S>(
             };
           }
           case "patch": {
-            const patch = input.ref === undefined ? view : await host.runtime.snapshot(exactRef(input.ref));
+            const patch =
+              input.ref === undefined ? view : await host.runtime.readPatch(exactRef(input.ref), view.profile);
             return { content: patch.bundle };
           }
           case "session": {
@@ -281,18 +311,30 @@ export function hostTools<S>(
   if (capabilities.includes("graph-draft")) {
     mount(
       "edit_graph_draft",
-      "Compile graph operations against the personal Patch. This replaces the unsaved draft, not the Profile. Propose graph-diff to ask the learner to accept it.",
-      schema(graphProperties, ["operations"]),
+      (batch
+        ? "Add nodes, edges, tags and targets to the unsaved graph draft; raw Core operations run after the typed fields. A call with operations alone replaces the draft. "
+        : "Compile graph operations into a draft against the personal Patch. ") +
+        "Propose graph-diff to ask the learner to accept it.",
+      schema({ ...graphProperties, ...batch?.properties }, batch ? [] : ["operations"]),
       async (raw, session) => {
-        const prepared = await graphDiff(host, raw, session);
-        host.drafts.set(session.id, { base: prepared.view.graph.terminal.digest, content: prepared.content });
+        const typed =
+          batch &&
+          Object.keys(batch.properties).some(
+            (key) => Object.hasOwn(raw, key) && (key !== "targets" || raw.operations === undefined),
+          );
+        const prepared = await graphDiff(host, raw, session, typed ? batch : undefined);
+        host.drafts.set(session.id, {
+          base: prepared.view.graph.terminal.digest,
+          content: prepared.content,
+          edits: prepared.edits,
+        });
         return { content: { status: "draft", report: prepared.compiled.report, graph: prepared.compiled.graph } };
       },
     );
   }
   mount(
     "propose",
-    'Ask approval for a Mission, graph-diff/revision, or preferences. For mission, input.mission is {id,statement,targets:[{node,provenance:{identity,digest}}],priority}; the same id revises an existing Mission. A Mission may start with targets:[] before charting; after graph acceptance, use mission again to attach its targets with exact provenance from read graph. For graph-diff/revision, input:{} submits the current edit_graph_draft; input.targets optionally selects Node ids. For preferences, input.text is the new text. For mode, input is {mode,then,entry}; choose an allowed switch from context. Entry shapes: {kind:"goal",text}, {kind:"mission",id}, {kind:"target",node}, {kind:"review",nodes}, or {kind:"lesson",opening:{missionId,number}} (omit number for the next uncleared Lesson). Call mission without scope to include Missions not yet targeted; its path supplies Lesson numbers after targets are attached. No proposed Profile change is applied before confirm.',
+    "Ask learner approval for a Mission (same id revises; targets:[] allowed before charting), graph-diff/revision (input:{} submits current edit_graph_draft), preferences, settings, or mode switch (choose an allowed switch from context). Nothing applies before confirm.",
     schema(
       {
         op: { enum: ["mission", "graph-diff", "revision", "preferences", "settings", "mode"] },
@@ -303,6 +345,11 @@ export function hostTools<S>(
               {
                 id: string,
                 statement: string,
+                plan: {
+                  type: ["string", "null"],
+                  pattern: "\\S",
+                  description: "Learner-facing Mission plan in Markdown. Omit on revision to keep it; null clears it.",
+                },
                 targets: {
                   type: "array",
                   items: schema(
@@ -324,15 +371,13 @@ export function hostTools<S>(
             entry: {
               type: "object",
               properties: {
-                kind: { enum: ["goal", "mission", "target", "review", "lesson", "checkpoint"] },
+                kind: { enum: ENTRY_KINDS },
                 text: string,
                 id: string,
                 node: string,
                 nodes: nodeList,
-                opening: schema({ missionId: string, number: { type: "integer", minimum: 1 } }, ["missionId"]),
               },
-              description:
-                "For a Lesson use {kind:'lesson',opening:{missionId,number}}; omit number for the next uncleared Lesson. The host resolves the complete snapshot.",
+              description: "For the current Lesson on a Mission, use {kind:'mission',id}.",
             },
             ...graphProperties,
             text: string,
@@ -355,13 +400,7 @@ export function hostTools<S>(
         );
         if (!allowed)
           throw new Error("Mode switch is not allowed. Allowed: " + JSON.stringify(selected?.switches ?? []));
-        let entry;
-        if (object(input.entry) && input.entry.kind === "lesson" && object(input.entry.opening)) {
-          const { missionId, number } = input.entry.opening;
-          if (number !== undefined && (typeof number !== "number" || !Number.isSafeInteger(number)))
-            throw new Error("Lesson number must be an integer");
-          entry = await host.lessonEntry(text(missionId, "Mission id"), number);
-        } else entry = input.entry === undefined ? undefined : modeEntry(input.entry);
+        const entry = input.entry === undefined ? undefined : modeEntry(input.entry);
         const to: ModeSwitch = { ...allowed, ...(entry === undefined ? {} : { entry }) };
         await host.switchMode(session, to);
         return { content: { status: "switching" }, switch: to };
@@ -385,13 +424,16 @@ export function hostTools<S>(
           return ref;
         };
       } else if (op === "mission") {
-        if (!isMission(input.mission))
+        const { plan: submittedPlan, ...definition } = args(input.mission);
+        const existing = (await host.missionReadings()).find(({ mission }) => mission.id === definition.id);
+        const plan = submittedPlan === undefined ? existing?.mission.plan : submittedPlan;
+        const mission = { ...definition, ...(plan == null ? {} : { plan }) };
+        if (!isMission(mission))
           throw new Error(
-            "input.mission must be a Core Mission (id, statement, targets:[{node,provenance:{identity,digest}}], priority:number)",
+            "input.mission must be a Core Mission (id, statement, targets:[{node,provenance:{identity,digest}}], priority:number, optional nonblank plan)",
           );
-        const mission = input.mission;
-        const existing = (await host.missionReadings()).some((reading) => reading.mission.id === mission.id);
-        apply = () => host.reviseMission(mission, !existing);
+        detail = { ...input, mission };
+        apply = () => host.reviseMission(mission, existing === undefined);
       } else if (op === "preferences") {
         const preferences = text(input.text, "preferences text");
         apply = async () =>
@@ -526,7 +568,9 @@ export function hostTools<S>(
   if (metadataKeys.length) {
     mount(
       "edit_metadata",
-      "Edit this mode's authorized metadata keys on existing Nodes: " + metadataKeys.join(", "),
+      "Edit this mode's authorized metadata keys on existing Nodes: " +
+        metadataKeys.join(", ") +
+        ". Material completion queries use the created Material's identity; local file-item attempts, including card recalls, have playground local.",
       schema({ nodes: nodeList, properties: { type: "object" } }, ["nodes", "properties"]),
       async (raw, session) => {
         const attached = nodes(raw.nodes);
@@ -563,15 +607,20 @@ export function hostTools<S>(
           .map((entry) => localPayload(entry, "local.patch"))
           .filter((entry) => entry !== undefined)
           .at(-1);
-        if (!entry || !object(entry.from) || !object(entry.to) || entry.to.digest !== view.graph.terminal.digest)
+        if (
+          !entry ||
+          entry.undoUnavailable ||
+          !object(entry.from) ||
+          !object(entry.to) ||
+          entry.to.digest !== view.graph.terminal.digest
+        )
           throw new Error("No current Session edit to undo");
         const before = await host.runtime.snapshot(exactRef(entry.from));
-        const revision = before.bundle.revisions.find(({ ref }) => sameExactPatchRef(ref, before.bundle.terminal));
-        if (!revision) throw new Error("Undo revision is missing");
+
         return {
           content: {
             status: "restored",
-            patch: await acceptContent(host, session, view.graph.terminal, revisionContent(revision)),
+            patch: await acceptContent(host, session, view.graph.terminal, before.personal),
           },
         };
       },

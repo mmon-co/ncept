@@ -1,4 +1,4 @@
-import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { basename, dirname, join, relative } from "node:path";
 import { createRequire } from "node:module";
 import type {
@@ -7,11 +7,12 @@ import type {
   ExtensionCommandContext,
   BuildSystemPromptOptions,
 } from "@earendil-works/pi-coding-agent";
-import type { Theory } from "@mmon-co/ncept-core";
+import { lessonHere, type Theory } from "@mmon-co/ncept-core";
 import { defaultTheory } from "@mmon-co/ncept-default-theory";
 import {
-  credentialsPath,
+  clearHubCredentials,
   openHost,
+  openInBrowser,
   parsePiSession,
   type Host,
   type HostSession,
@@ -45,7 +46,7 @@ function isBeginSession(value: unknown): value is BeginSession {
     return false;
   const intent = value.intent;
   if (!intent || typeof intent !== "object" || !("kind" in intent)) return false;
-  if (intent.kind === "new-mission" || intent.kind === "review") return true;
+  if (intent.kind === "new-mission") return true;
   if (!("missionId" in intent) || typeof intent.missionId !== "string") return false;
   return (
     intent.kind === "continue" ||
@@ -65,12 +66,11 @@ function isBeginSession(value: unknown): value is BeginSession {
 }
 
 /** One extension instance belongs to one pi session, including after /resume. */
-export default function ncept(pi: ExtensionAPI) {
+export default function concept(pi: ExtensionAPI) {
   let host: Host | undefined;
   let active: HostSession | undefined;
   let context: ExtensionContext;
   let mounted: HostChatSetup | undefined;
-  let transition: ModeSwitch | undefined;
   let pendingEnter: ((ctx: ExtensionCommandContext) => Promise<void>) | undefined;
   const ownTools = new Set<string>();
   const graded = new Set<string>();
@@ -138,7 +138,7 @@ export default function ncept(pi: ExtensionAPI) {
     if (host) return host;
     const manifest: unknown = JSON.parse(await readFile(join(ctx.cwd, "profile.json"), "utf8"));
     if (!manifest || typeof manifest !== "object" || !("theories" in manifest) || !Array.isArray(manifest.theories))
-      throw new Error("Not an mmon Profile. Run npx @mmon-co/ncept-pi init <dir> first.");
+      throw new Error("Not a Common Concept Profile. Run npx @mmon-co/ncept-pi init <dir> first.");
     const require = createRequire(join(ctx.cwd, "profile.json"));
     const theories: Theory<unknown>[] = [];
     for (const name of manifest.theories) {
@@ -150,18 +150,44 @@ export default function ncept(pi: ExtensionAPI) {
     host = await openHost({
       profileDir: ctx.cwd,
       hub: {
-        userAgent: "ncept-pi/" + version,
+        userAgent: "concept-pi/" + version,
         clientMetadataUrl: "https://pi.dev/oauth/client.json",
-        url: process.env.NCEPT_HUB_URL,
-        credentialsFile: process.env.NCEPT_CREDENTIALS_FILE,
+        url: process.env.CONCEPT_HUB_URL,
+        credentialsFile: process.env.CONCEPT_CREDENTIALS_FILE,
+        // A headless terminal can open a browser nobody sees; show the address too.
+        openUrl: async (url) => {
+          context.ui.notify("Sign in to Common Concept: " + url, "info");
+          await openInBrowser(url).catch(() => undefined);
+        },
       },
       theories,
       model,
+      onCloseError: (error) => context.ui.notify("Session close failed: " + String(error), "error"),
       confirm: async (proposal) => {
-        const accepted = await context.ui.confirm(
-          proposal.title,
-          proposal.description + "\n\n" + JSON.stringify(proposal.detail, null, 2),
-        );
+        if (proposal.defaultAccepted !== undefined) {
+          const add = "Add Mission";
+          const skip = "Skip Mission";
+          return (
+            (await context.ui.select(
+              proposal.title + " " + proposal.description,
+              proposal.defaultAccepted ? [add, skip] : [skip, add],
+            )) === add
+          );
+        }
+        const detail = JSON.stringify(proposal.detail, null, 2);
+        let message = proposal.description + "\n\n" + detail;
+        // bb's pi bridge cancels confirms over 8192 characters. Plain pi can show
+        // the full proposal; only the bridge needs a file for an oversized detail.
+        if (process.env.BB_THREAD_ID && message.length > 8000) {
+          const file = join(
+            "proposals",
+            new Date().toISOString().replace(/[:.]/g, "-") + "-" + proposal.kind + ".json",
+          );
+          await mkdir(join(context.cwd, "proposals"), { recursive: true });
+          await writeFile(join(context.cwd, file), detail + "\n");
+          message = proposal.description.slice(0, 7000) + "\n\nFull change: " + join(context.cwd, file);
+        }
+        const accepted = await context.ui.confirm(proposal.title, message);
         if (proposal.kind === "hub.import") importConfirmed = accepted;
         return accepted;
       },
@@ -215,14 +241,9 @@ export default function ncept(pi: ExtensionAPI) {
     await host.profile.registerSession(active.surface, basename(file), { trusted: ctx.isProjectTrusted() });
   }
 
-  function permitted(name: string, description: string): boolean {
-    if (ownTools.has(name)) return !!mounted?.tools.some((tool) => tool.name === name);
-    if (
-      mounted?.capabilities.includes("bash") &&
-      ["bash", "powershell", "edit", "write", "grep", "find", "ls"].includes(name)
-    )
-      return true;
-    return !!mounted?.capabilities.includes("web") && /web|search|browse|fetch/i.test(name + " " + description);
+  // The mode governs Common Concept's tools; the learner's harness tools stay theirs in every mode.
+  function permitted(name: string): boolean {
+    return !ownTools.has(name) || !!mounted?.tools.some((tool) => tool.name === name);
   }
 
   async function prepare(ctx: ExtensionContext, learnerMessage?: string): Promise<HostChatSetup> {
@@ -237,7 +258,7 @@ export default function ncept(pi: ExtensionAPI) {
         {
           name: "hub",
           description:
-            "Pull a Hub release by address without an account. In authoring mode, publish the current personal Patch and its bases/Materials as a release after learner confirmation; /ncept login signs in first.",
+            "Pull a Hub release by address without an account. In authoring mode, publish the current personal Patch and its bases/Materials as a release after learner confirmation; /concept login signs in first.",
           schema: {
             type: "object",
             properties: {
@@ -283,12 +304,26 @@ export default function ncept(pi: ExtensionAPI) {
         parameters: tool.schema,
         async execute(_id, input, _signal, _onUpdate, toolCtx) {
           context = toolCtx;
-          if (transition) throw new Error("A Session switch is pending.");
           await sync(toolCtx);
           if (!mounted) throw new Error("No active learning mode.");
           const currentTool = mounted.tools.find((candidate) => candidate.name === tool.name);
           if (!currentTool) throw new Error("Tool is not mounted in this mode.");
-          const result = await currentTool.run(input);
+          let result = await currentTool.run(input);
+          // Pi returns false for both No and dismissal, so its tutor cannot infer
+          // a refusal from the local host's boolean-confirmation result.
+          if (
+            result.content &&
+            typeof result.content === "object" &&
+            "status" in result.content &&
+            result.content.status === "refused"
+          )
+            result = {
+              ...result,
+              content: {
+                status: "not-accepted",
+                message: "The learner declined or did not answer. No change was applied.",
+              },
+            };
           if (result.switch && result.switch.then === "here") {
             active = {
               ...current,
@@ -296,6 +331,7 @@ export default function ncept(pi: ExtensionAPI) {
               ...(result.switch.entry ? { entry: result.switch.entry } : {}),
             };
             await prepare(toolCtx);
+            closePending(h, toolCtx);
           } else if (result.switch) {
             const to = result.switch;
             const carry = await carryFor(toolCtx, to);
@@ -313,26 +349,20 @@ export default function ncept(pi: ExtensionAPI) {
     pi.setActiveTools(
       pi
         .getAllTools()
-        .filter((tool) => permitted(tool.name, tool.description))
+        .filter((tool) => permitted(tool.name))
         .map(({ name }) => name),
     );
     return mounted;
   }
 
   function prompt(setup: HostChatSetup): string {
-    return (
-      setup.prompt +
-      "\n\n" +
-      setup.context +
-      "\n\nMounted Skills (read with skill):\n" +
-      setup.skills.map(({ name, description }) => "- " + name + ": " + description).join("\n")
-    );
+    return setup.prompt + "\n\n" + setup.context;
   }
 
   async function dashboard(ctx: ExtensionContext) {
     const reading = await (await getHost(ctx)).reading();
     ctx.ui.setWidget(
-      "ncept",
+      "concept",
       [
         "Me",
         ...reading.missions
@@ -342,10 +372,15 @@ export default function ncept(pi: ExtensionAPI) {
               mission.statement + " — " + (next[0]?.name ?? "chart the next stop") + "  /learn " + mission.id,
           ),
         reading.missions.length ? "" : "No Missions yet.  /learn <what I want to learn>",
-        reading.dueReview.length + " Nodes due for review.  /review",
-        "/learn  ·  /missions  ·  /author  ·  /hub pull <url>",
+        reading.dueReview.length +
+          (reading.dueReview.length === 1 ? " Node due for review." : " Nodes due for review."),
+        "/learn  ·  /missions  ·  /author  ·  /hub share  ·  /hub pull <url>",
       ].filter(Boolean),
     );
+  }
+
+  function closePending(h: Host, ctx: ExtensionContext) {
+    void h.sessions.closePending().catch((error) => ctx.ui.notify("Session close failed: " + String(error), "error"));
   }
 
   async function enter(
@@ -360,7 +395,7 @@ export default function ncept(pi: ExtensionAPI) {
     const empty = !ctx.sessionManager.getBranch().some((entry) => entry.type === "message");
     await sync(ctx);
     // Skip admission needs the current stop; it closes the outgoing Mission Session itself.
-    if (old && !aside && !selection.skip) await h.sessions.close(old);
+    if (old && !aside && !selection.skip) await h.sessions.end(old);
     const opened = await h.sessions.open(selection);
     if (empty) {
       active = opened;
@@ -368,6 +403,7 @@ export default function ncept(pi: ExtensionAPI) {
       pi.appendEntry(STATE, { id: opened.id });
       if (carry) pi.sendMessage({ customType: "ncept.carry", content: carry, display: false });
       if (kickoff) pi.sendUserMessage(kickoff);
+      closePending(h, ctx);
       return;
     }
     let claimed: (() => Promise<void | string>) | undefined;
@@ -375,7 +411,9 @@ export default function ncept(pi: ExtensionAPI) {
       session: opened.id,
       mode: opened.mode,
       aside,
-      ...(kickoff ? { kickoff } : {}),
+      ...(kickoff
+        ? { kickoff, learnerKickoff: selection.entry?.kind === "goal" && selection.entry.text === kickoff }
+        : {}),
       ...(carry ? { carry } : {}),
       claim: (open) => {
         claimed ??= open;
@@ -392,15 +430,18 @@ export default function ncept(pi: ExtensionAPI) {
             { customType: "ncept.continuation", content: continuation, display: false },
             { triggerTurn: true },
           );
+        closePending(h, ctx);
         return continuation;
       } catch (error) {
-        await h.sessions.close(opened);
+        await h.sessions.end(opened);
         active = old ? await h.sessions.open({ mode: old.mode, resume: old.id }) : undefined;
+        closePending(h, ctx);
         throw error;
       }
     }
     const finish = async (command: Pick<ExtensionCommandContext, "newSession">) => {
       const parentSession = ctx.sessionManager.getSessionFile();
+      let destination = ctx;
       const result = await command.newSession({
         ...(parentSession ? { parentSession } : {}),
         setup: async (sm) => {
@@ -408,14 +449,17 @@ export default function ncept(pi: ExtensionAPI) {
           if (carry) sm.appendCustomMessageEntry("ncept.carry", carry, false);
         },
         withSession: async (fresh) => {
+          destination = fresh;
+          context = fresh;
           if (kickoff) await fresh.sendUserMessage(kickoff);
         },
       });
       if (result.cancelled) {
-        await h.sessions.close(opened);
+        await h.sessions.end(opened);
         active = old ? await h.sessions.open({ mode: old.mode, resume: old.id }) : undefined;
         ctx.ui.notify("Session switch cancelled.", "info");
       }
+      closePending(h, destination);
     };
     if (ctx.newSession) await finish({ newSession: ctx.newSession });
     else pendingEnter = finish;
@@ -441,9 +485,17 @@ export default function ncept(pi: ExtensionAPI) {
   });
   pi.on("session_start", async (_event, ctx) => {
     await dashboard(ctx);
+    const path = join(ctx.cwd, ".pi/settings.json");
+    const settings = JSON.parse(await readFile(path, "utf8"));
+    if (settings.codemode?.mode === undefined) {
+      // Project settings keep native tools declared under an agent-directory "only" loadout.
+      // Existing Profiles pick this up on their next pi start.
+      settings.codemode = { ...settings.codemode, mode: "on" };
+      await writeFile(path, JSON.stringify(settings, null, 2) + "\n");
+    }
   });
   pi.on("before_agent_start", async (event, ctx) => {
-    ctx.ui.setWidget("ncept", undefined);
+    ctx.ui.setWidget("concept", undefined);
     relayingContinuation = event.messageType === "custom" && event.message.customType === "ncept.continuation";
     gradeReply = event.messageType === "user";
     const setup = relayingContinuation ? undefined : await prepare(ctx);
@@ -458,7 +510,7 @@ export default function ncept(pi: ExtensionAPI) {
   pi.on("agent_start", () => {
     // Global prompt renderers can run after before_agent_start; discard their
     // forced projection once every renderer has seen the tutor-owned options.
-    if (promptOptions) promptOptions.forceSystemPrompt = undefined;
+    if (promptOptions) delete promptOptions.forceSystemPrompt;
   });
   pi.on("context_with_system", async (event, ctx) => {
     if (relayingContinuation)
@@ -501,8 +553,7 @@ export default function ncept(pi: ExtensionAPI) {
     };
   });
   pi.on("tool_call", (event) => {
-    const tool = pi.getAllTools().find(({ name }) => name === event.toolName);
-    if (!tool || !permitted(tool.name, tool.description))
+    if (!permitted(event.toolName))
       return { block: true, reason: "This tool is not mounted in the current learning mode." };
   });
   pi.on("turn_end", async (_event, ctx) => {
@@ -515,9 +566,8 @@ export default function ncept(pi: ExtensionAPI) {
   });
   pi.on("agent_settled", async (_event, ctx) => {
     await sync(ctx);
-    if (!pendingEnter && !transition && active && host) transition = await host.sessions.settle(active);
-    if (pendingEnter || transition) pi.sendUserMessage("/ncept-next", { expandPromptTemplates: true });
-    else if (active) ctx.ui.setStatus("ncept", active.mode);
+    if (pendingEnter) pi.sendUserMessage("/concept-next", { expandPromptTemplates: true });
+    else if (active) ctx.ui.setStatus("concept", active.mode);
   });
 
   async function carryFor(ctx: ExtensionContext, to: Exclude<ModeSwitch, { then: "here" }>): Promise<string> {
@@ -574,7 +624,7 @@ export default function ncept(pi: ExtensionAPI) {
     }
     return carry;
   }
-  pi.registerCommand("ncept-next", {
+  pi.registerCommand("concept-next", {
     description: "Continue a tutor-requested Session switch",
     handler: async (_args, ctx) => {
       if (pendingEnter) {
@@ -583,10 +633,6 @@ export default function ncept(pi: ExtensionAPI) {
         await finish(ctx);
         return;
       }
-      if (!transition || transition.then === "here") return;
-      const to = transition;
-      transition = undefined;
-      await enter(ctx, to, "Continue.", await carryFor(ctx, to), to.then === "aside");
     },
   });
   pi.registerCommand("learn", {
@@ -622,21 +668,15 @@ export default function ncept(pi: ExtensionAPI) {
     handler: async (_args, ctx) => {
       const h = await getHost(ctx);
       const current = await session(ctx);
-      if (current.mode !== "lesson" || current.entry?.kind !== "lesson") {
+      const missionId = current.entry?.kind === "mission" ? current.entry.id : undefined;
+      const path = missionId && (await h.missions.list()).find(({ mission }) => mission.id === missionId)?.path;
+      const here = path ? lessonHere(path)?.lesson : undefined;
+      if (current.mode !== "lesson" || !missionId || !path || !here) {
         ctx.ui.notify("Open a Mission Lesson to skip.", "info");
         return;
       }
-      const lesson = current.entry.lesson;
-      const missionId = lesson.mission.id;
-      const reading = (await h.missions.list()).find(({ mission }) => mission.id === missionId);
-      const index =
-        reading?.next.findIndex(
-          (stop) =>
-            stop.kind === "lesson" &&
-            stop.nodes.length === lesson.nodes.length &&
-            stop.nodes.every((node) => lesson.nodes.includes(node)),
-        ) ?? -1;
-      const later = reading?.next.slice(index >= 0 ? index + 1 : 0) ?? [];
+      const stops = path.sections.flatMap(({ lessons }) => lessons);
+      const later = stops.slice(stops.indexOf(here) + 1).filter((stop) => !stop.cleared);
       const options = later.map((stop) => stop.kind + " " + stop.number + " — " + (stop.name ?? stop.nodes.join(", ")));
       const selected = await ctx.ui.select("Skip… Lessons in between are marked probably known.", [
         "Just this lesson",
@@ -652,17 +692,6 @@ export default function ncept(pi: ExtensionAPI) {
             : undefined;
       if (!skip) return;
       await enter(ctx, { mode: "lesson", skip }, "Let's continue this Mission.");
-    },
-  });
-  pi.registerCommand("review", {
-    description: "Review what is due",
-    handler: async (_args, ctx) => {
-      const { dueReview } = await (await getHost(ctx)).reading();
-      if (!dueReview.length) {
-        ctx.ui.notify("No review due.", "info");
-        return;
-      }
-      await enter(ctx, { mode: "lesson", entry: { kind: "review", nodes: dueReview } }, "Let's review.");
     },
   });
   pi.registerCommand("author", {
@@ -681,21 +710,45 @@ export default function ncept(pi: ExtensionAPI) {
       await dashboard(ctx);
     },
   });
+  // pi's built-in /share exports the session, and a built-in wins over an extension command.
   pi.registerCommand("hub", {
-    description: "Pull a Hub release: /hub pull <url or patch@version>",
+    description: "Share a Mission's map at a link or pull a release: /hub share [mission] · /hub pull <url>",
     handler: async (args, ctx) => {
-      const match = /^pull\s+(.+)$/.exec(args.trim());
-      if (!match?.[1]) {
-        ctx.ui.notify("Usage: /hub pull <url or patch@version>", "info");
+      const [verb = "", ...rest] = args.trim().split(/\s+/);
+      const operand = rest.join(" ");
+      if (verb === "share") return share(operand, ctx);
+      if (verb !== "pull" || !operand) {
+        ctx.ui.notify("Usage: /hub share [mission] · /hub pull <url or patch@version>", "info");
         return;
       }
-      const ref = await (await getHost(ctx)).hub.pull(match[1]);
+      const ref = await (await getHost(ctx)).hub.pull(operand);
       ctx.ui.notify("Adopted " + ref.identity + "@" + ref.digest, "info");
       await dashboard(ctx);
     },
   });
-  pi.registerCommand("ncept", {
-    description: "ncept login | logout | export-to-web | import-from-web",
+  async function share(id: string, ctx: ExtensionCommandContext) {
+    const h = await getHost(ctx);
+    await sync(ctx);
+    const missions = await h.missions.list();
+    let mission = missions.find(({ mission }) => mission.id === id)?.mission;
+    if (!mission) {
+      if (!missions.length) {
+        ctx.ui.notify("There is no Mission to share yet. Start one with /learn.", "info");
+        return;
+      }
+      const options = missions.map(({ mission }) => mission.statement.replace(/\s+/g, " ").slice(0, 100));
+      const selected = await ctx.ui.select("Share which Mission?", options);
+      if (!selected) return;
+      mission = missions[options.indexOf(selected)]?.mission;
+    }
+    if (!mission) return;
+    const title = await ctx.ui.input("Title for the shared map");
+    if (!title?.trim()) return;
+    const shared = await h.hub.share({ mission: mission.id, title });
+    ctx.ui.notify("Shared at " + shared.url + "\nAnyone with the link can read it and learn from it.", "info");
+  }
+  pi.registerCommand("concept", {
+    description: "concept login | logout | export-to-web | import-from-web",
     handler: async (args, ctx) => {
       const h = await getHost(ctx);
       await sync(ctx);
@@ -705,7 +758,7 @@ export default function ncept(pi: ExtensionAPI) {
           ctx.ui.notify("Signed in to Common Concept.", "info");
           break;
         case "logout":
-          await rm(process.env.NCEPT_CREDENTIALS_FILE ?? credentialsPath(), { force: true });
+          await clearHubCredentials(process.env.CONCEPT_CREDENTIALS_FILE);
           host = undefined;
           ctx.ui.notify("Signed out of Common Concept.", "info");
           break;
@@ -732,7 +785,7 @@ export default function ncept(pi: ExtensionAPI) {
           break;
         }
         default:
-          ctx.ui.notify("Usage: /ncept login | logout | export-to-web | import-from-web", "info");
+          ctx.ui.notify("Usage: /concept login | logout | export-to-web | import-from-web", "info");
       }
     },
   });

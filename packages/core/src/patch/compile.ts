@@ -1,12 +1,9 @@
-import { contentDigest } from "../digest.js";
 import { PatchCompileError } from "./errors.js";
 import type {
-  ClosedPatchBundle,
   EdgeId,
   ExactPatchRef,
   GraphCompilationInput,
   PatchContent,
-  PatchId,
   PatchMetadata,
   NodeId,
   ResolvedGraph,
@@ -18,7 +15,16 @@ import { metadataSetsForEntity } from "./metadata.js";
 import { nodeCascadedProperty } from "./guidance.js";
 import { projectVisualGraph } from "./project.js";
 import { resolvePatchBundle } from "./resolve.js";
+import { manifestDigest, packPatchContent, unpackPatchContentAsync } from "./merkle.js";
+import {
+  resolveSparsePatch,
+  resolveSparsePatchView,
+  readSparseManifest,
+  sparseReader,
+  type SparsePatchInput,
+} from "./sparse.js";
 import { selectGraph } from "./select.js";
+import type { PatchSelection } from "./node-aliases.js";
 
 const HIGH_IN_DEGREE = 5;
 
@@ -104,28 +110,6 @@ export function composePatch(
       ],
     },
     metadata: { ...content.metadata, citations: [...content.metadata.citations, ...citations] },
-  };
-}
-
-export function applyGraphDiff(content: PatchContent, diff: CompiledGraphDiff): PatchContent {
-  return composePatch(content, diff.operations, diff.citations, diff.retractions);
-}
-
-function prospectiveBundle(
-  bundle: ClosedPatchBundle,
-  operations: SemanticDelta["operations"],
-  citations: PatchMetadata["citations"],
-  retractions: readonly string[],
-): ClosedPatchBundle {
-  const terminalKey = exactPatchRefKey(bundle.terminal);
-  const terminal = bundle.revisions.find((revision) => exactPatchRefKey(revision.ref) === terminalKey);
-  if (terminal === undefined) throw new PatchCompileError("invalid-bundle", "terminal Patch revision is missing");
-  const { ref, ...value } = terminal;
-  const content = composePatch(value, operations, citations, retractions);
-  const next = { identity: ref.identity, digest: contentDigest(content) };
-  return {
-    terminal: next,
-    revisions: bundle.revisions.map((item) => (item === terminal ? { ref: next, ...content } : item)),
   };
 }
 
@@ -251,13 +235,11 @@ function resolvedLabels(graph: ResolvedGraph): Set<NodeId> {
 }
 
 function approximateReport(
-  bundle: ClosedPatchBundle,
+  terminal: ExactPatchRef,
+  current: ResolvedGraph,
   operations: SemanticDelta["operations"],
   targets: readonly NodeId[],
-  retractions: readonly string[],
-  selection?: ReadonlyMap<PatchId, ExactPatchRef>,
 ): GraphDiffCompileReport {
-  const current = resolvePatchBundle(prospectiveBundle(bundle, [], [], retractions), undefined, selection);
   const nodes = new Set(current.nodes.map(({ id }) => id));
   const edges = new Map(current.edges.map((edge) => [edge.id, edge]));
   const labelled = resolvedLabels(current);
@@ -269,20 +251,19 @@ function approximateReport(
         if (subject.kind === "node" && typeof operation.metadataSet.properties[NODE_LABEL_PROPERTY] === "string")
           labelled.add(subject.id);
   }
-  return reportFor(bundle.terminal, nodes, edges, labelled, targets);
+  return reportFor(terminal, nodes, edges, labelled, targets);
 }
 
 /**
- * Elaborations retain their coarse Node's method. An authored tag definition is the complete
- * membership choice, including explicit exclusions; generated discovery tags describe immutable
+ * Elaborations retain their coarse Node's method. An explicit definition chooses this delta's
+ * membership; retained bases still supply their own. Generated discovery tags describe immutable
  * release closures, not an authored strand.
  */
 function carryElaborationTags(
-  bundle: ClosedPatchBundle,
+  before: ResolvedGraph,
   operations: SemanticDelta["operations"],
-  selection?: ReadonlyMap<PatchId, ExactPatchRef>,
+  authoredTags: () => ReadonlySet<string>,
 ): SemanticDelta["operations"] {
-  const before = resolvePatchBundle(bundle, undefined, selection);
   const existing = new Set(before.nodes.map(({ id }) => id));
   const added = new Set(
     operations.flatMap((op) => (op.kind === "add-node" && !existing.has(op.node.id) ? [op.node.id] : [])),
@@ -297,11 +278,7 @@ function carryElaborationTags(
   }
   if (!parents.size) return operations;
   const explicit = new Set(operations.flatMap((op) => (op.kind === "define-tag" ? [op.tag.name] : [])));
-  const authored = new Set(
-    bundle.revisions.flatMap((revision) =>
-      revision.delta.operations.flatMap((op) => (op.kind === "define-tag" ? [op.tag.name] : [])),
-    ),
-  );
+  const authored = authoredTags();
   return [
     ...operations,
     ...before.tags.flatMap((tag): SemanticDelta["operations"] => {
@@ -319,30 +296,24 @@ function carryElaborationTags(
   ];
 }
 
-/** Compile a proposed delta against one exact User graph and describe its Mission cone. */
-export function compileGraphDiff(
-  bundle: ClosedPatchBundle,
+function structuralError(error: unknown) {
+  return (
+    error instanceof PatchCompileError &&
+    ["dangling-edge", "missing-display-metadata", "dependency-cycle"].includes(error.code)
+  );
+}
+
+function finishDiff(
+  terminal: ExactPatchRef,
+  graph: ResolvedGraph,
   operations: SemanticDelta["operations"],
   targets: readonly NodeId[],
-  citations: PatchMetadata["citations"] = [],
-  retractions: readonly string[] = [],
-  selection?: ReadonlyMap<PatchId, ExactPatchRef>,
+  citations: PatchMetadata["citations"],
+  retractions: readonly string[],
 ): CompiledGraphDiff {
-  operations = carryElaborationTags(bundle, operations, selection);
-  let graph: ResolvedGraph;
-  try {
-    graph = resolvePatchBundle(prospectiveBundle(bundle, operations, citations, retractions), undefined, selection);
-    projectVisualGraph({ graph, annotations: {} });
-  } catch (error) {
-    if (
-      error instanceof PatchCompileError &&
-      ["dangling-edge", "missing-display-metadata", "dependency-cycle"].includes(error.code)
-    )
-      throw new GraphDiffCompileError(approximateReport(bundle, operations, targets, retractions, selection));
-    throw error;
-  }
+  projectVisualGraph({ graph, annotations: {} });
   const report = reportFor(
-    bundle.terminal,
+    terminal,
     new Set(graph.nodes.map(({ id }) => id)),
     new Map(graph.edges.map((edge) => [edge.id, edge])),
     resolvedLabels(graph),
@@ -352,8 +323,73 @@ export function compileGraphDiff(
   return { graph, report, operations, citations, retractions };
 }
 
+export async function compileSparseGraphDiff(
+  input: SparsePatchInput,
+  operations: SemanticDelta["operations"],
+  targets: readonly NodeId[],
+  citations: PatchMetadata["citations"] = [],
+  retractions: readonly string[] = [],
+  selection?: PatchSelection,
+  // New add-node operations can make additional aliases read relatively in the prospective Notebook.
+  prospectiveSelection: PatchSelection | ((content: PatchContent) => Promise<PatchSelection>) | undefined = selection,
+  // A proposal can read more of its bases than its postimage takes.
+  prospectiveBases?: (operations: SemanticDelta["operations"]) => Promise<PatchContent["bases"]>,
+): Promise<CompiledGraphDiff & { readonly content: PatchContent }> {
+  const { terminal } = input;
+  const { store } = sparseReader(input);
+  const before = await resolveSparsePatch(terminal, store, { selection });
+  operations = carryElaborationTags(before.graph, operations, () => before.authoredTags);
+  const own = await unpackPatchContentAsync(await readSparseManifest(store, terminal), (d) =>
+    store.getChunk(d, terminal.digest),
+  );
+  async function prospective(content: PatchContent, reading: PatchSelection | undefined) {
+    const { manifest, chunks } = packPatchContent(content);
+    const ref = { identity: terminal.identity, digest: manifestDigest(manifest) };
+    const overlay = {
+      getManifest: (d: typeof ref.digest) => store.getManifest(d),
+      getChunk: async (d: typeof ref.digest, owner?: typeof ref.digest) =>
+        (owner === undefined || owner === ref.digest ? chunks.get(d) : undefined) ?? store.getChunk(d, owner),
+    };
+    return (
+      await resolveSparsePatchView(ref, overlay, { selection: reading }, new Map([[exactPatchRefKey(ref), manifest]]))
+    ).graph;
+  }
+  const content = composePatch(
+    prospectiveBases ? { ...own, bases: await prospectiveBases(operations) } : own,
+    operations,
+    citations,
+    retractions,
+  );
+  try {
+    return {
+      ...finishDiff(
+        terminal,
+        await prospective(
+          content,
+          typeof prospectiveSelection === "function" ? await prospectiveSelection(content) : prospectiveSelection,
+        ),
+        operations,
+        targets,
+        citations,
+        retractions,
+      ),
+      content,
+    };
+  } catch (error) {
+    if (!structuralError(error)) throw error;
+    const current = retractions.length
+      ? await prospective(composePatch(own, [], [], retractions), selection)
+      : before.graph;
+    throw new GraphDiffCompileError(approximateReport(terminal, current, operations, targets));
+  }
+}
+
 export function compileGraph(input: GraphCompilationInput): VisualGraph {
   const resolved = resolvePatchBundle(input.bundle, undefined, input.selection);
+  return visualGraph(input, resolved);
+}
+
+export function visualGraph(input: Omit<GraphCompilationInput, "bundle">, resolved: ResolvedGraph): VisualGraph {
   const attachedNames = new Set<string>();
   for (const tag of input.attachedTags ?? []) {
     if (tag.authority === "patch") throw new Error(`attached tag '${tag.name}' cannot claim Patch authority`);

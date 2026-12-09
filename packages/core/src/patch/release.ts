@@ -1,8 +1,12 @@
-import { contentDigest, type ContentDigest } from "../digest.js";
+import { hasShortIdSuffix } from "../resource-url.js";
+import type { ContentDigest } from "../digest.js";
+import { packPatchContent, manifestDigest, manifestBytes, chunkBytes } from "./merkle.js";
 import { compileGraph } from "./compile.js";
 import { PatchCompileError } from "./errors.js";
+import { canonicalDelta } from "./material.js";
 import { discoveryTags, isAttachment, lastMetadataContribution, metadataSetsForEntity } from "./metadata.js";
 import {
+  provenanceOf,
   exactPatchRefKey,
   NODE_LABEL_PROPERTY,
   type Attachment,
@@ -17,7 +21,8 @@ import {
   type RootPatchDefinition,
   type SemanticDelta,
 } from "./model.js";
-import { resolvePatchBundle } from "./resolve.js";
+import type { NodeAliases } from "./node-aliases.js";
+import { notebookSelection, resolvePatchBundle, resolvePatchBundleWithVariants } from "./resolve.js";
 
 export const PERSONAL_PATCH_ID = "patch-personal" as const;
 export class PatchContentError extends Error {}
@@ -35,16 +40,40 @@ export function isNodeId(value: unknown): value is NodeId {
   return typeof value === "string" && /^node-[0-9a-z-]+$/.test(value);
 }
 
+// Content is immutable once built, so one object's canonical form is computed once: a host
+// validating a large closure otherwise serializes and hashes each revision several times in one
+// transaction (charging its budget, minting the candidate, verifying each closure it builds).
+const canonical = new WeakMap<PatchContent, { digest: ContentDigest; bytes: number; delta: SemanticDelta }>();
+
+function canonicalForm(content: PatchContent) {
+  let form = canonical.get(content);
+  if (!form) {
+    const { manifest, chunks } = packPatchContent(content);
+    let bytes = manifestBytes(manifest);
+    for (const chunk of chunks.values()) bytes += chunkBytes(chunk);
+    form = { digest: manifestDigest(manifest), bytes, delta: canonicalDelta(content.delta) };
+    canonical.set(content, form);
+  }
+  return form;
+}
+
 /** Canonical content identity; release names and host lifecycle are not content. */
 export function revisionDigest(content: PatchContent): ContentDigest {
-  return contentDigest({ bases: content.bases, delta: content.delta, metadata: content.metadata });
+  return canonicalForm(content).digest;
+}
+
+/** Canonical UTF-8 bytes of the manifest and its distinct chunks. */
+export function revisionBytes(content: PatchContent): number {
+  return canonicalForm(content).bytes;
 }
 
 export function candidateRevision(identity: PatchId, content: PatchContent): PatchRevision {
+  if (hasShortIdSuffix(identity)) throw new PatchContentError(`Patch identity uses a reserved URL suffix: ${identity}`);
+  const { digest, delta } = canonicalForm(content);
   return {
-    ref: { identity, digest: revisionDigest(content) },
+    ref: { identity, digest },
     bases: content.bases,
-    delta: content.delta,
+    delta,
     metadata: content.metadata,
   };
 }
@@ -53,7 +82,26 @@ export function revisionContent(revision: PatchRevision): PatchContent {
   return { bases: revision.bases, delta: revision.delta, metadata: revision.metadata };
 }
 
-/** Compute and verify the exact transitive closure from host-supplied content only. */
+/** The closure of a Notebook revision, with its direct bindings selecting the resolved bases. */
+export function notebookBundleForRevision(
+  ref: ExactPatchRef,
+  contents: ReadonlyMap<ContentDigest, PatchContent>,
+): ClosedPatchBundle {
+  const content = contents.get(ref.digest);
+  if (!content) throw new Error("Notebook content unavailable");
+  return bundleForRevision(ref, contents, new Map(content.bases.map((base) => [base.identity, base])));
+}
+
+export function resolveNotebookRevision(
+  ref: ExactPatchRef,
+  contents: ReadonlyMap<ContentDigest, PatchContent>,
+  aliases: NodeAliases,
+) {
+  const bundle = notebookBundleForRevision(ref, contents);
+  return { bundle, ...resolvePatchBundleWithVariants(bundle, [], undefined, notebookSelection(bundle, aliases)) };
+}
+
+/** Close and digest-verify exact revisions from host-supplied content. Resolution checks the resulting graph. */
 export function bundleForRevision(
   terminal: ExactPatchRef,
   contents: ReadonlyMap<ContentDigest, PatchContent>,
@@ -74,7 +122,12 @@ export function bundleForRevision(
       verified.add(ref.digest);
     }
     if (revisions.has(key)) return;
-    const revision = { ref, bases: content.bases, delta: content.delta, metadata: content.metadata };
+    const revision = {
+      ref: { identity: ref.identity, digest: ref.digest },
+      bases: content.bases,
+      delta: content.delta,
+      metadata: content.metadata,
+    };
     active.add(key);
     for (const base of content.bases) {
       visit(base);
@@ -85,9 +138,7 @@ export function bundleForRevision(
     revisions.set(key, revision);
   };
   visit(terminal);
-  const bundle = { terminal, revisions: [...revisions.values()] };
-  resolvePatchBundle(bundle, undefined, selection);
-  return bundle;
+  return { terminal, revisions: [...revisions.values()] };
 }
 
 function metadataId(id: NodeId | `edge-${string}`): `metadata-${string}` {
@@ -283,7 +334,7 @@ export function rootDefinition(identity: PatchId, content: PatchContent): RootPa
       graph,
       metadataSetsForEntity(graph, entity).flatMap((set) => {
         const value = set.properties[key];
-        const source = graph.provenance.metadataProperties[set.id]?.[key]?.at(-1);
+        const source = provenanceOf(graph.provenance.metadataProperties, set.id)?.[key]?.at(-1);
         return value !== undefined && source !== undefined ? [{ value, source }] : [];
       }),
     )?.value;

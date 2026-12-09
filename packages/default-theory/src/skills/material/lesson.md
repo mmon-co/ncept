@@ -1,13 +1,19 @@
 # lesson
 
-The host closes the Lesson once its focus Nodes' completion queries hold over all evidence, including recorded reports of real steps. It wakes you only for a learner message or a Material run that ended with criteria unmet.
+When a milestone clears, recount, name the check-in as next, and close. Otherwise carry on while time and attention allow; recount and close even mid-Lesson when it's time to stop.
 
-1. **Read the Lesson:** its focus Nodes (the path in `theory mission`), their criteria and guidance, memory, trail, and the Materials already about them. A Lesson whose Materials shipped with an adopted Patch is already open; wait for the learner.
+1. **Read the Lesson:** focus Nodes, criteria, guidance, memory, trail and Materials (`items`). On a conjectured Mission, read the next unmet milestone Node's `theory trail` before teaching. If an adopted Patch's Materials are open, wait for the learner.
 
-2. **First turn: give the work and set completion.** For a real step, open a brief Material: what to do, what it serves (its dependents), what done looks like, and preparation that helps, such as working through a draft or rehearsing a conversation in a Roleplay. Set the Node's `pedagogy:completion` query to the evidence its criterion requires. The work itself is the check; the Lesson closes on the learner's report, recorded as `records` directs. Leave a return reminder through the host's mechanics. For exercise-based work, add teaching Material and one assessment set of short, single-question tasks, with `completion` queries for its focus Nodes sized to their criteria; end the teaching Document with `::next{id="<assessment set id>" title="<Set title>"}` and open only that Document: the learner opens the set from it.
+2. **Start with the work:**
+   - **Conjectured Mission:** use the newest attempt if it's since the last teaching, even from elsewhere. Otherwise elicit a short whole-performance attempt at a useful rung they can try, leaving most of the sitting for teaching. If no rung is viable yet, teach the first missing prerequisite. Record attempts on the milestone Node, judging aid as usual. Teach to what broke in the Lesson's Nodes; use `record_missing_capability` if the miss fits no Node.
+   - Recheck `fadingPrerequisiteOfHere` with fresh problems before building on them ([review.md](review.md)). Otherwise open with retrieval on a prerequisite or recent Node with Records unless an authored action or measure comes first. Record via `retrieval-opener`.
+   - **Memory:** add and open cards in one batch. **Real-world step:** brief the task, purpose, standard and prep. Record the work as the check; leave a host reminder.
+   - **Exercises:** add teaching and a Set of short, single-question tasks. Link the Set at the reading's end; open only the reading.
 
-3. **Teach as the Mission's and Nodes' guidance directs,** including the sequence it sets.
+3. **Follow Mission and Node guidance.** Keep completion queries; fill missing ones or lightly revise plainly wrong ones. Work other due Nodes or queue a Problem when useful. Revise the chart in place for gaps, splits or method changes unless this would pull the sitting off teaching.
 
-4. **When a run ends unmet,** read results, teach what's missed, and add new assessment items against the same checklist; rerun only assessments generating their own instances. An error that traces to no Node is a `missing-capability` proposal; a prerequisite that keeps failing gets its Review proposed.
+4. **After an unmet Lesson assessment:** teach to the misses; use fresh items against the same checklist (reuse only Sets that generate fresh instances). Recheck a failing prerequisite in chat; defer collapsed ones to the check-in. Use `record_missing_capability` for misses fitting no Node.
 
-**Cheat sheet:** Lessons are rarely revisited; reference is. Keep one cheat-sheet document per Patch, with a glossary where the subject has its own terms, adding a term once the learner can use it. The first Lesson to use one of a Node's `pedagogy:resources` adds it to a references Material, with locators for its Nodes.
+5. **If the measure stays flat since the method was set,** propose a Mission revision here replacing the method and preserving its effect on the measure. Follow their saved preference; otherwise say what changes and why in one sentence, with no question. If still flat after one change, open a check-in.
+
+**References:** Maintain one cheat-sheet Document per Patch, with a glossary where the domain has its own terms. Add each term once the learner can use it. The first Lesson using a Node's `pedagogy:resources` adds it to a references Material with Node locators.

@@ -199,7 +199,7 @@ function* assess(
   }
   const criteria: Record<string, string> = {
     attempted:
-      "Did the learner attempt the posed task (including an explicit I don't know), rather than ask a question, discuss it, dispute a verdict, or quit without answering?",
+      "Use the Node criteria to interpret references in the posed task (such as 'write one'). Did the learner supply a candidate answer or try to do the requested work, regardless of correctness? When the task asks the learner to pose a question, posing one is the attempt. Asking about the task without trying it does not count. Count an explicit I don't know as an attempt.",
     dontKnow: "Is the learner explicitly saying they do not know the answer to the posed task?",
   };
   let index = 0;
@@ -300,10 +300,21 @@ export function* evaluateWatchedReply(ctx: Ctx, message: string): Program<unknow
   return yield* assess(ctx, spec, { message }, watch.id);
 }
 
+export const posedTask = {
+  type: "string",
+  description: "The check as posed, verbatim. A question the learner asks alongside the answer is separate.",
+};
+export const learnerAttempt = {
+  type: "string",
+  description:
+    "The learner's own words answering this check. Leave out any separate question they ask in the same send.",
+};
+
 const specProperties = {
-  task: { type: "string", minLength: 1 },
+  task: { ...posedTask, minLength: 1 },
   rubric: {
     type: "array",
+    description: "Criteria for the posed task alone.",
     minItems: 1,
     items: {
       type: "object",
@@ -368,12 +379,12 @@ export const evaluationTools: readonly Tool<unknown, unknown, DefaultState>[] = 
   {
     name: "evaluation_judge",
     description:
-      "Grade one response and record the verdict. Supply response text or a selected learner message identity for original media.",
+      "Grade one posed check and record the verdict. Supply the answer excerpt as response for text, or a selected learner message identity for original media.",
     schema: {
       type: "object",
       additionalProperties: false,
       required: specKeys,
-      properties: { ...specProperties, response: { type: "string" }, message: { type: "string", minLength: 1 } },
+      properties: { ...specProperties, response: learnerAttempt, message: { type: "string", minLength: 1 } },
       oneOf: [
         {
           type: "object",

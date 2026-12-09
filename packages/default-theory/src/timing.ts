@@ -1,39 +1,13 @@
 import { isNodeId, type ResolvedGraph } from "@mmon-co/ncept-core/patch";
 import type { Observation } from "@mmon-co/ncept-core/observations";
 import type { LessonActivity } from "@mmon-co/ncept-core/theory";
-import { isDemonstration, initDefaultState } from "./state.js";
+import { isHoming, initDefaultState } from "./state.js";
 
 export type LessonTiming = Readonly<{ minutesPerNode: number; rough: boolean }>;
 export const UNMEASURED_LESSON_TIMING: LessonTiming = { minutesPerNode: 20, rough: true };
-export const UNMEASURED_REVIEW_TIMING: LessonTiming = { minutesPerNode: 2, rough: true };
 
-/** Unique unaided checks in Review Sessions; acquisition already predates these checks. */
-export function measuredReviewTiming(
-  observations: readonly Observation[],
-  activities: readonly LessonActivity[],
-): LessonTiming {
-  const reviews = activities.filter((activity) => activity.stop?.kind === "review");
-  const surfaces = new Map(
-    reviews.flatMap((activity) =>
-      [activity.surface, ...(activity.relatedSurfaces ?? [])].map((surface) => [surface, activity] as const),
-    ),
-  );
-  const reviewed = new Set<string>();
-  for (const observation of observations) {
-    const activity = observation.surface === undefined ? undefined : surfaces.get(observation.surface);
-    if (!activity || observation.at < activity.startedAt || observation.standing === "abandoned") continue;
-    const payload = observation.payload;
-    if (isDemonstration(payload) && payload.unaided && activity.stop?.nodes?.includes(payload.node.node))
-      reviewed.add(activity.surface + "/" + payload.node.node);
-  }
-  const activeMs = reviews.reduce((sum, activity) => sum + activity.activeMs, 0);
-  return reviewed.size && activeMs > 0
-    ? { minutesPerNode: activeMs / 60_000 / reviewed.size, rough: false }
-    : UNMEASURED_REVIEW_TIMING;
-}
-
-/** Actual demonstration transitions, not attempts or currently-known Nodes. The fold sees the
- * evidence at its recording time, so forgetting after a lesson does not erase the measurement.
+/** Measure demonstrated transitions at recording time. Later forgetting or a change in
+ * Record homes does not erase work the Session did.
  */
 export function measuredLessonTiming(
   graph: ResolvedGraph,
@@ -50,19 +24,31 @@ export function prepareLessonTiming(
   observations: readonly Observation[],
   activities: readonly LessonActivity[],
 ) {
-  const teaching = activities.filter((activity) => activity.stop?.kind !== "review");
-  const lessonSurfaces = new Map(teaching.map((activity) => [activity.surface, activity]));
+  const lessonSurfaces = new Map(
+    activities.flatMap((activity) =>
+      [activity.surface, ...(activity.relatedSurfaces ?? [])].map((surface) => [surface, activity] as const),
+    ),
+  );
   const demonstrated = new Set<string>();
   function* transitions() {
     const state = initDefaultState(graph);
     let consumed = 0;
     for (const [index, observation] of observations.entries()) {
-      const activity = observation.surface === undefined ? undefined : lessonSurfaces.get(observation.surface);
-      if (activity === undefined || observation.at < activity.startedAt || observation.standing === "abandoned")
-        continue;
+      if (observation.standing === "abandoned") continue;
+      const payload = observation.payload;
+      let activity = observation.surface === undefined ? undefined : lessonSurfaces.get(observation.surface);
+      const homing = isHoming(payload) ? payload : undefined;
+      if (!homing && (!activity || observation.at < activity.startedAt)) continue;
       // Skipped evidence still belongs to the prefix, but never to this activity's denominator.
       if (consumed < index) state.step(observations.slice(consumed, index));
+      consumed = index;
       const before = state.read(observation.at);
+      if (homing) {
+        const record = before.records.find(({ id }) => id === homing.of);
+        activity = record?.surface === undefined ? undefined : lessonSurfaces.get(record.surface);
+        if (!activity || !record || record.at < activity.startedAt) continue;
+      }
+      if (!activity) continue;
       state.step([observation]);
       consumed = index + 1;
       const after = state.read(observation.at);
@@ -73,7 +59,7 @@ export function prepareLessonTiming(
     }
   }
   const scan = transitions();
-  const activeMs = teaching.reduce((sum, activity) => sum + activity.activeMs, 0);
+  const activeMs = activities.reduce((sum, activity) => sum + activity.activeMs, 0);
   const rough = () => {
     // Single-turn lessons have no gaps; zero active time is already unmeasured.
     if (activeMs <= 0) return true;

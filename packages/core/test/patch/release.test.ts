@@ -1,11 +1,10 @@
 import { expect, test } from "bun:test";
 import { canonicalJson, contentDigest, sha256Hex } from "../../src/digest";
 import {
-  applyGraphDiff,
+  provenanceOf,
   bundleForRevision,
   candidateRevision,
   compareReleaseVersions,
-  compileGraphDiff,
   composePatch,
   emptyPatch,
   lessonOperations,
@@ -20,6 +19,7 @@ import {
   type PatchContent,
   type RootPatchDefinition,
 } from "../../src/patch";
+import { compileDiff } from "./compile-diff";
 
 const document = (text: string) => ({ kind: "blob" as const, hash: contentDigest(text), mediaType: "text/markdown" });
 
@@ -67,11 +67,11 @@ test("base closure uses supplied content, preserves manifest order, deduplicates
   ]);
   const graph = resolvePatchBundle(bundle);
   expect(graph.nodes).toEqual([{ id: "node-a" }]);
-  expect(graph.provenance.nodes["node-a"]).toEqual([{ patch: sharedRef, operationIndex: 0 }]);
+  expect(provenanceOf(graph.provenance.nodes, "node-a")).toEqual([{ patch: sharedRef, operationIndex: 0 }]);
   expect(revisionDigest({ ...terminal, bases: [...terminal.bases].reverse() })).not.toBe(revisionDigest(terminal));
 });
 
-test("base closure rejects missing content, digest mismatches and incompatible exact revisions", () => {
+test("closing checks content availability and digests; resolution checks compatible revisions", () => {
   const base = rootContent(definition);
   const ref = candidateRevision("patch-course", base).ref;
   const terminal = { ...emptyPatch(), bases: [ref] };
@@ -79,29 +79,31 @@ test("base closure rejects missing content, digest mismatches and incompatible e
     /missing Patch patch-course/,
   );
   const clone = { ...ref, identity: "patch-clone" as const };
-  expect(resolvePatchBundle(bundleForRevision(clone, contents(base))).provenance.nodes["node-a"]?.[0]?.patch).toEqual(
-    clone,
-  );
+  expect(
+    provenanceOf(resolvePatchBundle(bundleForRevision(clone, contents(base))).provenance.nodes, "node-a")?.[0]?.patch,
+  ).toEqual(clone);
   expect(() => bundleForRevision(ref, new Map([[ref.digest, emptyPatch()]]))).toThrow(/does not match/);
   const newer = { ...base, metadata: { ...base.metadata, properties: { "patch:title": "New title" } } };
   const conflicting = { ...terminal, bases: [ref, candidateRevision("patch-course", newer).ref] };
   expect(() =>
-    bundleForRevision(candidateRevision("patch-personal", conflicting).ref, contents(base, newer, conflicting)),
+    resolvePatchBundle(
+      bundleForRevision(candidateRevision("patch-personal", conflicting).ref, contents(base, newer, conflicting)),
+    ),
   ).toThrow(/resolves to both/);
 });
 
-test("Notebook diff compilation and application preserve citations and compute the resulting exact provenance", () => {
+test("Notebook diff compilation and application preserve citations and compute the resulting exact provenance", async () => {
   const empty = emptyPatch();
   const before = candidateRevision("patch-personal", empty);
   const bundle = bundleForRevision(before.ref, contents(empty));
   const operations = lessonOperations({ id: "node-a", label: "A", lesson: document("Explain A.") });
   const citations = [{ kind: "external_source" as const, source: "https://example.org/source" }];
-  const compiled = compileGraphDiff(bundle, operations, ["node-a"], citations);
-  const next = applyGraphDiff(empty, compiled);
+  const compiled = await compileDiff(bundle, operations, ["node-a"], citations);
+  const next = compiled.content;
   const after = candidateRevision("patch-personal", next);
   expect(compiled.report.compiledAgainst).toEqual(before.ref);
   expect(compiled.graph.terminal).toEqual(after.ref);
-  expect(compiled.graph.provenance.nodes["node-a"]).toEqual([{ patch: after.ref, operationIndex: 0 }]);
+  expect(provenanceOf(compiled.graph.provenance.nodes, "node-a")).toEqual([{ patch: after.ref, operationIndex: 0 }]);
   expect(resolvePatchBundle(bundleForRevision(after.ref, contents(next)))).toEqual(compiled.graph);
   expect(next.metadata.citations).toEqual(citations);
   expect(composePatch(next, [], [{ kind: "based_on", source: before.ref }]).metadata.citations).toEqual([
@@ -112,7 +114,7 @@ test("Notebook diff compilation and application preserve citations and compute t
   expect(empty.metadata.citations).toEqual([]);
 });
 
-test("an accepted own Edge can be reversed without reminting Nodes or rewriting history", () => {
+test("an accepted own Edge can be reversed without reminting Nodes or rewriting history", async () => {
   const accepted = composePatch(emptyPatch(), [
     ...lessonOperations({ id: "node-a", label: "A", lesson: document("Explain A.") }),
     ...lessonOperations({ id: "node-b", label: "B", lesson: document("Explain B.") }),
@@ -122,14 +124,14 @@ test("an accepted own Edge can be reversed without reminting Nodes or rewriting 
   const bundle = bundleForRevision(before.ref, contents(accepted));
   const oldGraph = resolvePatchBundle(bundle);
   const oldContent = structuredClone(accepted);
-  const compiled = compileGraphDiff(
+  const compiled = await compileDiff(
     bundle,
     [{ kind: "add-edge", edge: { id: "edge-ba", from: "node-b", to: "node-a" } }],
     ["node-a"],
     [],
     ["edge-ab"],
   );
-  const next = applyGraphDiff(accepted, compiled);
+  const next = compiled.content;
   const after = candidateRevision("patch-personal", next);
   const graph = resolvePatchBundle(bundleForRevision(after.ref, contents(accepted, next)));
   expect(graph).toEqual(compiled.graph);
@@ -152,7 +154,7 @@ test("an accepted own Edge can be reversed without reminting Nodes or rewriting 
     [inheritedBundle, "edge-ab"],
   ] as const) {
     try {
-      compileGraphDiff(source, [], [], [], [id]);
+      await compileDiff(source, [], [], [], [id]);
       throw new Error(`expected '${id}' retraction to fail`);
     } catch (error) {
       expect(error).toBeInstanceOf(PatchCompileError);
@@ -162,7 +164,7 @@ test("an accepted own Edge can be reversed without reminting Nodes or rewriting 
   }
 });
 
-test("composed content validates exact masks and conflicts against supplied bases", () => {
+test("composed content validates exact masks and conflicts against supplied bases", async () => {
   const base = rootContent(definition);
   const ref = candidateRevision("patch-course", base).ref;
   const notebook = { ...emptyPatch(), bases: [ref] };
@@ -173,7 +175,7 @@ test("composed content validates exact masks and conflicts against supplied base
     entity: { kind: "metadata-set" as const, id: "metadata-a" as const },
     property: "display:label",
   };
-  const diff = compileGraphDiff(
+  const diff = await compileDiff(
     bundle,
     [
       { kind: "mask-contribution", mask },
@@ -188,21 +190,21 @@ test("composed content validates exact masks and conflicts against supplied base
     ],
     ["node-a"],
   );
-  const next = applyGraphDiff(notebook, diff);
+  const next = diff.content;
   expect(
     resolvePatchBundle(bundleForRevision(candidateRevision("patch-personal", next).ref, contents(base, next)))
       .metadataSets[0]?.properties,
   ).toEqual({ "display:label": "Renamed" });
-  expect(() =>
-    compileGraphDiff(bundle, [{ kind: "mask-contribution", mask: { ...mask, operationIndex: 99 } }], []),
-  ).toThrow(/source operation does not exist/);
-  expect(() =>
-    compileGraphDiff(
+  expect(
+    await compileDiff(bundle, [{ kind: "mask-contribution", mask: { ...mask, operationIndex: 99 } }], []).catch(String),
+  ).toMatch(/source operation does not exist/);
+  expect(
+    await compileDiff(
       bundle,
       [{ kind: "add-metadata-set", metadataSet: { id: "metadata-a", subjects: [], properties: {} } }],
       [],
-    ),
-  ).toThrow(/subjects/);
+    ).catch(String),
+  ).toMatch(/subjects/);
 });
 
 test("root lesson construction and validation are value-only and round trip editable content", () => {
@@ -270,8 +272,8 @@ test("cloned instances share canonical content without instance-derived metadata
   const cloneGraph = resolvePatchBundle(bundleForRevision(clone.ref, contents(content)));
   expect(firstGraph.nodes).toEqual(cloneGraph.nodes);
   expect(firstGraph.metadataSets).toEqual(cloneGraph.metadataSets);
-  expect(firstGraph.provenance.nodes["node-a"]?.[0]?.patch).toEqual(first.ref);
-  expect(cloneGraph.provenance.nodes["node-a"]?.[0]?.patch).toEqual(clone.ref);
+  expect(provenanceOf(firstGraph.provenance.nodes, "node-a")?.[0]?.patch).toEqual(first.ref);
+  expect(provenanceOf(cloneGraph.provenance.nodes, "node-a")?.[0]?.patch).toEqual(clone.ref);
 });
 
 test("shared digest closure preserves both instances and exact masks do not suppress the other clone", () => {
@@ -282,7 +284,7 @@ test("shared digest closure preserves both instances and exact masks do not supp
   const terminal = candidateRevision("patch-personal", plain).ref;
   const bundle = bundleForRevision(terminal, contents(plain, content));
   expect(bundle.revisions.map(({ ref }) => ref)).toEqual([first, clone, terminal]);
-  expect(resolvePatchBundle(bundle).provenance.nodes["node-a"]).toEqual([
+  expect(provenanceOf(resolvePatchBundle(bundle).provenance.nodes, "node-a")).toEqual([
     { patch: first, operationIndex: 0 },
     { patch: clone, operationIndex: 0 },
   ]);
@@ -299,7 +301,7 @@ test("shared digest closure preserves both instances and exact masks do not supp
   const maskedRef = candidateRevision("patch-personal", masked).ref;
   const graph = resolvePatchBundle(bundleForRevision(maskedRef, contents(masked, content)));
   expect(graph.nodes).toEqual([{ id: "node-a" }]);
-  expect(graph.provenance.nodes["node-a"]).toEqual([{ patch: clone, operationIndex: 0 }]);
+  expect(provenanceOf(graph.provenance.nodes, "node-a")).toEqual([{ patch: clone, operationIndex: 0 }]);
   expect(candidateRevision("patch-mask-clone", masked).delta).toEqual(masked.delta);
 });
 

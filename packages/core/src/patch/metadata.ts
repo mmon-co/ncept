@@ -1,5 +1,6 @@
 import { canonicalJson, isContentDigest } from "../digest.js";
 import { PatchCompileError } from "./errors.js";
+import { validatePatchMissionPointers } from "./missions.js";
 import {
   isPatchSkillEntries,
   isPatchToolEntries,
@@ -11,7 +12,6 @@ import {
   GUIDANCE_PROPERTIES,
   PEDAGOGY_OPENING_PROPERTY,
   PEDAGOGY_FIRST_MESSAGE_PROPERTY,
-  nodeCascadedProperty,
 } from "./guidance.js";
 import {
   exactPatchRefKey,
@@ -64,13 +64,41 @@ export function metadataSubjectAppliesToEntity(
   return entity.kind === "node" ? tag?.nodes.includes(entity.id) === true : tag?.edges.includes(entity.id) === true;
 }
 
+// Callers ask once per entity, so scanning every set each time is quadratic in a large course;
+// a graph's sets are indexed by the entities they apply to on the first ask.
+const setsByEntity = new WeakMap<Pick<ResolvedGraph, "tags" | "metadataSets">, Map<string, MetadataSet[]>>();
+function entitySetIndex(graph: Pick<ResolvedGraph, "tags" | "metadataSets">): Map<string, MetadataSet[]> {
+  let index = setsByEntity.get(graph);
+  if (index) return index;
+  index = new Map();
+  // The first tag of a name is the one `metadataSubjectAppliesToEntity` reads.
+  const tags = new Map<string, (typeof graph.tags)[number]>();
+  for (const tag of graph.tags) if (!tags.has(tag.name)) tags.set(tag.name, tag);
+  for (const set of graph.metadataSets) {
+    const keys = new Set<string>();
+    for (const subject of set.subjects) {
+      if (subject.kind !== "tag") keys.add(metadataSubjectKey(subject));
+      else {
+        const tag = tags.get(subject.name);
+        for (const id of tag?.nodes ?? []) keys.add(metadataSubjectKey({ kind: "node", id }));
+        for (const id of tag?.edges ?? []) keys.add(metadataSubjectKey({ kind: "edge", id }));
+      }
+    }
+    for (const key of keys) {
+      const sets = index.get(key);
+      if (sets) sets.push(set);
+      else index.set(key, [set]);
+    }
+  }
+  setsByEntity.set(graph, index);
+  return index;
+}
+
 export function metadataSetsForEntity(
   graph: Pick<ResolvedGraph, "tags" | "metadataSets">,
   entity: EntityMetadataSubject,
 ): readonly MetadataSet[] {
-  return graph.metadataSets.filter((set) =>
-    set.subjects.some((subject) => metadataSubjectAppliesToEntity(graph, subject, entity)),
-  );
+  return entitySetIndex(graph).get(metadataSubjectKey(entity)) ?? [];
 }
 
 /** A Metadata set identifies what it is attached to: contributions may not move it, and a
@@ -165,7 +193,7 @@ export function validateMetadataProperties(properties: Readonly<Record<string, M
       );
 }
 
-function validateOpeningProperties(properties: Readonly<Record<string, MetadataValue>>): void {
+export function validateOpeningProperties(properties: Readonly<Record<string, MetadataValue>>): void {
   for (const property of [PEDAGOGY_OPENING_PROPERTY, PEDAGOGY_FIRST_MESSAGE_PROPERTY])
     if (property in properties && (typeof properties[property] !== "string" || !properties[property].trim()))
       throw new PatchCompileError(
@@ -176,26 +204,53 @@ function validateOpeningProperties(properties: Readonly<Record<string, MetadataV
     throw new PatchCompileError("invalid-metadata-value", "Choose either first-turn guidance or a first message");
 }
 
+export const openingForms = (set: MetadataSet) =>
+  Number(PEDAGOGY_OPENING_PROPERTY in set.properties) + 2 * Number(PEDAGOGY_FIRST_MESSAGE_PROPERTY in set.properties);
+
+export type OpeningTarget =
+  | ["set", MetadataSet["id"]]
+  | ["subject", string]
+  | ["node", ResolvedGraph["nodes"][number]["id"]];
+
+export function openingConflict(target: "subject" | "node", id: string) {
+  return new PatchCompileError(
+    "invalid-metadata-value",
+    target === "subject"
+      ? "Choose either first-turn guidance or a first message"
+      : "Node '" + id + "' carries both opening forms",
+  );
+}
+
 /** Validate the effective targets when minting a revision, including tag-to-Node cascades. */
-export function validateAuthoredOpenings(graph: ResolvedGraph): void {
-  const targets = new Map<string, Record<string, MetadataValue>>();
+export function validateAuthoredOpenings(
+  graph: ResolvedGraph,
+  violation: (target: OpeningTarget, error: PatchCompileError) => void = (_, error) => {
+    throw error;
+  },
+): void {
+  const subjects = new Map<string, number>();
   for (const set of graph.metadataSets) {
-    validateOpeningProperties(set.properties);
+    const forms = openingForms(set);
+    if (!forms) continue;
+    try {
+      validateOpeningProperties(set.properties);
+    } catch (error) {
+      if (!(error instanceof PatchCompileError)) throw error;
+      violation(["set", set.id], error);
+    }
     for (const subject of set.subjects) {
       const key = metadataSubjectKey(subject);
-      const properties = targets.get(key) ?? {};
-      for (const property of [PEDAGOGY_OPENING_PROPERTY, PEDAGOGY_FIRST_MESSAGE_PROPERTY])
-        if (set.properties[property] !== undefined) properties[property] = set.properties[property];
-      targets.set(key, properties);
-      validateOpeningProperties(properties);
+      const previous = subjects.get(key) ?? 0;
+      subjects.set(key, previous | forms);
+      if (previous !== 3 && (previous | forms) === 3) violation(["subject", key], openingConflict("subject", key));
     }
   }
-  for (const { id } of graph.nodes)
-    if (
-      nodeCascadedProperty(graph, id, PEDAGOGY_OPENING_PROPERTY) !== undefined &&
-      nodeCascadedProperty(graph, id, PEDAGOGY_FIRST_MESSAGE_PROPERTY) !== undefined
-    )
-      throw new PatchCompileError("invalid-metadata-value", `Node '${id}' carries both opening forms`);
+  // Opening validity depends on the presence of each scalar, irrespective of which
+  // contribution wins its cascade. A tag contributes to every Node it contains.
+  for (const { id } of graph.nodes) {
+    const forms = metadataSetsForEntity(graph, { kind: "node", id }).reduce((bits, set) => bits | openingForms(set), 0);
+    if (forms === 3) violation(["node", id], openingConflict("node", id));
+  }
 }
 
 /**
@@ -204,6 +259,7 @@ export function validateAuthoredOpenings(graph: ResolvedGraph): void {
  * and a migration overwrites it with a new revision rather than rewriting it.
  */
 export function validateAuthoredContent(content: PatchContent): void {
+  validatePatchMissionPointers(content.metadata.properties);
   const sets = [
     content.metadata.properties,
     ...content.delta.operations.flatMap((operation) =>

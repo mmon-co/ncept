@@ -1,13 +1,26 @@
+import { randomUUID } from "node:crypto";
 import { readFile, realpath, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import { experimental_defineHostEntry } from "@get-bb/plugin-sdk/host";
 import { getAgentDir, ProjectTrustStore } from "@earendil-works/pi-coding-agent";
 import { initProject } from "@mmon-co/ncept-pi";
-import { openHost, openLearningReader, openProfile } from "@mmon-co/ncept-local";
-import { isMissionRevision, isRunActiveChange } from "@mmon-co/ncept-core";
-import { defaultTheory } from "@mmon-co/ncept-default-theory";
+import {
+  beginHubBrowserSignIn,
+  hasHubCredentials,
+  HubSignInRequired,
+  openHost,
+  openLearningReader,
+  openProfile,
+  type HubBrowserSignIn,
+} from "@mmon-co/ncept-local";
+import { isMissionRevision, isRunActiveChange, lessonHere, type NodeId } from "@mmon-co/ncept-core";
+import { defaultTheory, homeDefaultRecords } from "@mmon-co/ncept-default-theory";
 import { handoffSchema, hostContract } from "./contract";
+import { settleGraph } from "./graph-positions";
+
+const hub = { url: process.env.CONCEPT_HUB_URL, credentialsFile: process.env.CONCEPT_CREDENTIALS_FILE };
+const signIns = new Map<string, { directory: string; signIn: HubBrowserSignIn; polling: boolean }>();
 
 export default experimental_defineHostEntry({
   contract: hostContract,
@@ -24,6 +37,49 @@ export default experimental_defineHostEntry({
       await host.missions.retire(missionId, outcome);
       return {};
     },
+    share: async ({ directory, missionId, title }) => {
+      const host = await openHost({
+        profileDir: directory,
+        theories: [defaultTheory],
+        model: async () => {
+          throw new Error("Sharing a Mission makes no model requests");
+        },
+        // The Share form in the Learn panel is the confirmation.
+        confirm: async () => true,
+        hub,
+      });
+      try {
+        const { url } = await host.hub.share({ mission: missionId, title, signIn: false });
+        return { url };
+      } catch (error) {
+        if (error instanceof HubSignInRequired) return { signInRequired: true as const };
+        throw error;
+      }
+    },
+    shareSignedIn: () => hasHubCredentials(hub),
+    shareSignIn: async ({ directory }) => {
+      const signIn = await beginHubBrowserSignIn(hub);
+      const attempt = randomUUID();
+      signIns.set(attempt, { directory, signIn, polling: false });
+      setTimeout(() => signIns.delete(attempt), signIn.expiresAt - Date.now()).unref();
+      return { attempt, url: signIn.url };
+    },
+    pollShareSignIn: async ({ directory, attempt }) => {
+      const current = signIns.get(attempt);
+      if (!current || current.directory !== directory) throw new Error("Sign-in expired. Try again.");
+      if (current.polling) return false;
+      current.polling = true;
+      try {
+        const ready = await current.signIn.poll();
+        if (ready) signIns.delete(attempt);
+        return ready;
+      } catch (error) {
+        signIns.delete(attempt);
+        throw error;
+      } finally {
+        current.polling = false;
+      }
+    },
     recognize: async ({ directory }) => {
       try {
         await readFile(join(directory, "profile.json"));
@@ -36,16 +92,46 @@ export default experimental_defineHostEntry({
     reading: async ({ directory }) => {
       const reading = await (await openLearningReader(directory, [defaultTheory])).reading();
       return {
-        missions: reading.missions.map(({ mission, run, next }) => ({
+        missions: reading.missions.map(({ mission, run, next, checkIn }) => ({
           id: mission.id,
           statement: mission.statement,
           active: Boolean(run.active),
           retired: Boolean(run.retired),
           nodes: mission.targets.length,
-          next: next[0]?.name ?? null,
+          next: checkIn ? "Check-in" : (next[0]?.name ?? null),
         })),
         dueReview: reading.dueReview,
         sessions: reading.sessions,
+      };
+    },
+    map: async ({ directory, missionId }) => {
+      const reading = await (await openLearningReader(directory, [defaultTheory])).reading();
+      const missions = reading.missions.map(({ mission }) => {
+        const cone = new Set<string>(mission.targets.map(({ node }) => node));
+        for (const id of cone) for (const edge of reading.edges) if (edge.to === id) cone.add(edge.from);
+        return { id: mission.id, statement: mission.statement, cone: [...cone] };
+      });
+      // A Mission's own drawing is its cone as a layered tree, prerequisites first; the whole graph settles freely.
+      const cone = missionId === undefined ? undefined : missions.find((item) => item.id === missionId)?.cone;
+      if (missionId !== undefined && !cone) throw new Error("Unknown Mission");
+      const nodes = cone ? reading.nodes.filter((node) => cone.includes(node.id)) : reading.nodes;
+      const edges = cone
+        ? reading.edges.filter((edge) => cone.includes(edge.from) && cone.includes(edge.to))
+        : reading.edges;
+      const positions = new Map(
+        settleGraph({ nodes, edges, ...(cone ? { arrangement: "layered" as const } : {}) }).map((item) => [
+          item.id,
+          item,
+        ]),
+      );
+      return {
+        nodes: nodes.map((node) => ({
+          ...node,
+          x: positions.get(node.id)?.x ?? 0,
+          y: positions.get(node.id)?.y ?? 0,
+        })),
+        edges,
+        missions,
       };
     },
     mission: async ({ directory, missionId }) => {
@@ -53,22 +139,45 @@ export default experimental_defineHostEntry({
       const item = reading.missions.find(({ mission }) => mission.id === missionId);
       if (!item) throw new Error("Unknown Mission");
       const label = (id: string) => reading.nodes.find((node) => node.id === id)?.label ?? id;
-      const active = item.run.past.find((entry) => entry.kind === "session" && entry.session === item.run.active);
-      const frozen = active?.kind === "session" ? active.stop : undefined;
+      const active = reading.sessions.find((session) => session.id === item.run.active);
+      const here = item.path && lessonHere(item.path)?.lesson;
+      const canReviseLesson = Boolean(here && active?.mode === "lesson" && active.entry?.kind === "mission");
+      const lessons = (item.path?.sections ?? []).flatMap(({ lessons }) => lessons.filter((stop) => stop.numbered));
+      const { records, current } = homeDefaultRecords(reading.graph, reading.observations, reading.now);
+      const recordNodes = new Map<string, Set<NodeId>>();
+      for (const { id, surface } of records) {
+        const homes = current.get(id);
+        if (!surface || !homes?.size) continue;
+        const nodes = recordNodes.get(surface) ?? new Set<NodeId>();
+        for (const node of homes) nodes.add(node);
+        recordNodes.set(surface, nodes);
+      }
+      const sessions = new Map(reading.sessions.map((session) => [session.id, session]));
+      const sessionLabel = (id: string) => {
+        const session = sessions.get(id);
+        const nodes = session && recordNodes.get(session.surface);
+        const names = nodes
+          ? lessons
+              .filter((stop) => stop.nodes.some((node) => nodes.has(node)))
+              .map((stop) => `Lesson ${stop.number}: ${stop.name ?? stop.nodes.map(label).join(" · ")}`)
+          : [];
+        return names.length ? names.join("; ") : (session?.title ?? id);
+      };
       return {
         id: item.mission.id,
         statement: item.mission.statement,
         active: item.run.active,
         retired: Boolean(item.run.retired),
-        canReviseLesson: reading.sessions.find((session) => session.id === item.run.active)?.entry?.kind === "lesson",
+        canReviseLesson,
         next: item.next[0]?.name ?? null,
+        checkIn: item.checkIn,
         asides: [...item.run.asides],
         sections: (item.path?.sections ?? []).map((section) => ({
           number: section.number,
           label: label(section.milestone),
           minutesLeft: section.minutesLeft,
           lessons: section.lessons.map((stop) => ({
-            skip: { kind: stop.kind, number: stop.number, ...(stop.checkpoint ? { checkpoint: stop.checkpoint } : {}) },
+            skip: { kind: stop.kind, number: stop.number },
             kind: stop.kind,
             name: stop.name ?? stop.nodes.map(label).join(" · "),
             nodes: [...stop.nodes],
@@ -79,16 +188,7 @@ export default experimental_defineHostEntry({
               stop.cleared &&
               stop.nodes.some((id) => reading.nodes.find((node) => node.id === id)?.status === "tentative"),
             minutes: stop.minutes,
-            checkpoint: Boolean(stop.checkpoint),
-            active: Boolean(
-              frozen &&
-              (frozen.kind === "checkpoint"
-                ? stop.checkpoint && stop.checkpoint.milestone === frozen.milestone
-                : stop.kind === frozen.kind &&
-                  frozen.nodes &&
-                  stop.nodes.length === frozen.nodes.length &&
-                  stop.nodes.every((id) => frozen.nodes?.includes(id))),
-            ),
+            active: canReviseLesson && stop === here,
           })),
         })),
         history: item.run.past.map((entry) => ({
@@ -98,9 +198,7 @@ export default experimental_defineHostEntry({
           ...("parent" in entry ? { parent: entry.parent } : {}),
           label:
             entry.kind === "session"
-              ? (reading.sessions.find((session) => session.id === entry.session)?.title ??
-                entry.stop?.name ??
-                entry.session)
+              ? sessionLabel(entry.session)
               : entry.kind === "ghost"
                 ? "Probably known · " + entry.nodes.map(label).join(", ")
                 : entry.kind === "theory-updated"
@@ -119,6 +217,7 @@ export default experimental_defineHostEntry({
       const settings = {
         packages: source ? [resolve(source, "../pi"), source] : ["npm:@mmon-co/ncept-pi", "npm:@mmon-co/ncept-bb"],
         sessionDir: "sessions",
+        codemode: { mode: "on" },
       };
       await writeFile(join(dir, ".pi/settings.json"), JSON.stringify(settings, null, 2) + "\n");
       new ProjectTrustStore(getAgentDir()).set(await realpath(dir), true);
@@ -126,7 +225,7 @@ export default experimental_defineHostEntry({
     },
     entry: async ({ directory, intent }) => {
       const profile = await (await openProfile(directory, [defaultTheory], { readOnly: true })).read();
-      if (!("missionId" in intent)) return { title: intent.kind === "review" ? "Review" : "Charting · New Mission" };
+      if (!("missionId" in intent)) return { title: "Charting · New Mission" };
       const revision = profile.log.findLast((item) => isMissionRevision(item) && item.mission.id === intent.missionId);
       if (!revision || !isMissionRevision(revision)) throw new Error("Unknown Mission");
       const active = profile.log.findLast((item) => isRunActiveChange(item) && item.mission === intent.missionId);

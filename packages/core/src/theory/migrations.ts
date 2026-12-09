@@ -1,7 +1,11 @@
 import { tryParse } from "std-semver";
 import {
   candidateRevision,
+  resolveNotebookRevision,
+  type ResolvedGraph,
   exactPatchRefKey,
+  NO_NODE_ALIASES,
+  notebookSelection,
   resolvePatchBundle,
   revisionContent,
   revisionDigest,
@@ -16,19 +20,44 @@ import type { Theory, TheoryRequirement } from "./theory.js";
 /** A stored-data generation; patch releases and build metadata do not change it. */
 export type TheoryDataVersion = `${number}.${number}`;
 
-/** Pure forward rewrite from one minor to the next within the same major. */
+/** A content rewrite may depend on effective metadata inherited from bases. Resolve lazily:
+ * without a candidate this reads the authored closure; with one it reads the migrated bases. */
+type MigrationGraphs = { basesChanged: boolean; resolve: (candidate?: PatchContent) => ResolvedGraph };
+
+/**
+ * Pure forward rewrite from one minor to the next within the same major. A step with no
+ * rewrite keeps every stored shape and changes only what the Theory derives from it, such as
+ * tag membership: hosts move the pin and discard derived state without reading the Profile.
+ */
 export type TheoryMigration = Readonly<{
   from: TheoryDataVersion;
   to: TheoryDataVersion;
   /** Rewrite one Patch's content without mutating it; identity and revision minting belong to the caller. */
-  migratePatch(content: PatchContent): PatchContent;
+  migratePatch?(content: PatchContent, graphs?: MigrationGraphs): PatchContent;
   /**
    * Apply migratePatch to live heads and rewrite Profile.log without mutating the input.
    * Changed content gets new exact references; hosts retain old revisions as unread history.
    * Observations are in Profile.log, not a separate host-specific collection.
    */
-  migrate(profile: Profile): Profile;
+  migrate?(profile: Profile): Profile;
+  /** Hosts retaining source events rewrite their live payloads in the same transaction as the Profile. */
+  migrateOutcome?(payload: unknown, profile: Profile): unknown;
 }>;
+
+/** The installed pin when no step from the stored pin rewrites stored data, else undefined. */
+export function theoryPinMigration(
+  theory: MigrationTheory,
+  requirement: TheoryRequirement,
+): TheoryRequirement | undefined {
+  const plan = planTheoryMigration(theory, requirement);
+  const rewrites = plan.steps.some((step) => step.migratePatch || step.migrate || step.migrateOutcome);
+  return rewrites ? undefined : plan.requirement;
+}
+
+/** A release can stay packed when its pin needs no Patch rewrite. */
+export function theoryPatchNeedsMigration(theory: MigrationTheory, requirement: TheoryRequirement): boolean {
+  return planTheoryMigration(theory, requirement).steps.some((step) => step.migratePatch !== undefined);
+}
 
 export type TheoryProfileMigrationResult = Readonly<{
   profile: Profile;
@@ -47,10 +76,11 @@ export function migrateTheoryPatchContent(
   theory: MigrationTheory,
   requirement: TheoryRequirement,
   content: PatchContent,
+  graphs?: MigrationGraphs,
 ): PatchContent {
   const { steps } = planTheoryMigration(theory, requirement);
   let migrated = content;
-  for (const step of steps) migrated = step.migratePatch(migrated);
+  for (const step of steps) if (step.migratePatch) migrated = step.migratePatch(migrated, graphs);
   return migrated;
 }
 
@@ -68,6 +98,7 @@ export function migrateTheoryPatchClosure(
 ): Readonly<{ terminal: PatchRevision; revisions: readonly PatchRevision[] }> {
   const revisions = new Map(bundle.revisions.map((revision) => [exactPatchRefKey(revision.ref), revision]));
   const migrated = new Map<string, PatchRevision>();
+  const contents = new Map(bundle.revisions.map((revision) => [revision.ref.digest, revisionContent(revision)]));
   const visit = (ref: ExactPatchRef, inherited: TheoryRequirement): PatchRevision => {
     const key = exactPatchRefKey(ref);
     const held = migrated.get(key);
@@ -75,11 +106,35 @@ export function migrateTheoryPatchClosure(
     const revision = revisions.get(key);
     if (!revision) throw new Error("Incomplete Patch closure");
     const pin = declared.get(key) ?? inherited;
-    const content = migrateTheoryPatchContent(theory, pin, revisionContent(revision));
-    const next = candidateRevision(ref.identity, {
-      ...content,
-      bases: content.bases.map((base) => visit(base, pin).ref),
+    const authoredBases = revision.bases;
+    const relinkBase = (base: PatchContent["bases"][number]) => ({ ...base, ...visit(base, pin).ref });
+    const bases = authoredBases.map(relinkBase);
+    const basesChanged = bases.some((base, i) => base.digest !== revision.bases[i]?.digest);
+    function relink(content: PatchContent): PatchContent {
+      const pointers = content.bases === authoredBases ? bases : content.bases.map(relinkBase);
+      if (pointers.every((base, i) => base.digest === content.bases[i]?.digest)) return content;
+      return {
+        ...content,
+        bases: pointers,
+        delta: {
+          operations: content.delta.operations.map((op) => {
+            if (op.kind !== "mask-contribution") return op;
+            const source = migrated.get(exactPatchRefKey(op.mask.source))?.ref;
+            return source ? { ...op, mask: { ...op.mask, source } } : op;
+          }),
+        },
+      };
+    }
+    const content = migrateTheoryPatchContent(theory, pin, revisionContent(revision), {
+      basesChanged,
+      resolve(candidate) {
+        const at = candidate ? candidateRevision(ref.identity, relink(candidate)) : revision;
+        contents.set(at.ref.digest, revisionContent(at));
+        return resolveNotebookRevision(at.ref, contents, NO_NODE_ALIASES).graph;
+      },
     });
+    const next = candidateRevision(ref.identity, relink(content));
+    contents.set(next.ref.digest, revisionContent(next));
     migrated.set(key, next);
     return next;
   };
@@ -101,10 +156,28 @@ export function migrateTheoryProfile(
   validateLiveBundle(profile);
   let migrated = profile;
   for (const step of steps) {
+    if (!step.migrate) continue;
     migrated = step.migrate(migrated);
     validateLiveBundle(migrated);
   }
   return { profile: migrated, requirement: migratedRequirement };
+}
+
+/** Source journals are host-owned; compose the same validated path used for portable Profile data. */
+export function migrateTheoryOutcomes(
+  theory: MigrationTheory,
+  requirement: TheoryRequirement,
+  payloads: readonly unknown[],
+  profile: Profile,
+): readonly unknown[] {
+  const { steps } = planTheoryMigration(theory, requirement);
+  let migrated = payloads;
+  let current = profile;
+  for (const step of steps) {
+    migrated = migrated.map((payload) => (step.migrateOutcome ? step.migrateOutcome(payload, current) : payload));
+    if (step.migrate) current = step.migrate(current);
+  }
+  return migrated;
 }
 
 function planTheoryMigration(theory: MigrationTheory, requirement: TheoryRequirement) {
@@ -139,5 +212,5 @@ function validateLiveBundle(profile: Profile): void {
       throw new Error(`Theory migration Patch content does not match ${revision.ref.identity}@${revision.ref.digest}`);
   }
   // Resolution checks the exact closure, including duplicate/unused revisions and base conflicts.
-  resolvePatchBundle(profile.patches);
+  resolvePatchBundle(profile.patches, undefined, notebookSelection(profile.patches, NO_NODE_ALIASES));
 }

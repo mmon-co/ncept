@@ -5,24 +5,6 @@ import type { ExactPatchRef, NodeId } from "@mmon-co/ncept-core/patch";
 export { isCompletionOutcome } from "./state.js";
 export type { CompletionOutcome } from "./state.js";
 
-/** Content captured when retrieval happened, not a pointer to an editable card. */
-export interface RecallOutcome {
-  readonly kind: "recall";
-  readonly card: {
-    readonly id: string;
-    readonly front: string;
-    readonly back: string;
-    readonly nodes: readonly NodeRef[];
-  };
-  readonly grade: {
-    readonly id: string;
-    readonly cardId: string;
-    readonly gradedAt: string;
-    readonly answer: string;
-    readonly grade: "again" | "hard" | "good" | "easy";
-  };
-}
-
 export interface QuizOutcome {
   readonly kind: "quiz";
   readonly id: string;
@@ -68,8 +50,23 @@ const exactRef = (value: unknown): value is ExactPatchRef =>
   isContentDigest(value.digest);
 const nodeRef = (value: unknown): value is NodeRef => object(value) && nodeId(value.node) && exactRef(value.provenance);
 
+type OutcomeCheck = {
+  readonly id: string;
+  readonly about: readonly NodeId[];
+  readonly hint?: string;
+} & (
+  | { readonly kind: "test"; readonly correction?: string }
+  | {
+      readonly ask: string;
+      readonly shown: string;
+      readonly absent: string;
+      readonly mistaken?: Readonly<Record<string, string>>;
+      readonly corrections?: Readonly<Record<string, string>>;
+    }
+);
+
 /**
- * One assessed Quizzes Playground response, with the Problem captured at open and the revision pinned there.
+ * One assessed Problem response, with its content and revision captured before grading.
  * Answer describes the response surface; grader records who judged it.
  */
 export interface AttemptOutcome {
@@ -77,6 +74,7 @@ export interface AttemptOutcome {
   readonly problem: {
     readonly id: string;
     readonly digest: string;
+    /** Empty when the response is retained but no Node can receive evidence from it. */
     readonly about: readonly NodeId[];
     readonly prompt: string;
     readonly presentation?: string;
@@ -87,6 +85,11 @@ export interface AttemptOutcome {
         }
       | { readonly kind: "short" }
       | { readonly kind: "text" }
+      | {
+          readonly kind: "code";
+          readonly material?: { readonly id: string; readonly revision: ExactPatchRef };
+          readonly feedback?: "on-run" | "on-submit" | "hidden";
+        }
       | { readonly kind: "roleplay"; readonly material: { readonly id: string; readonly revision: ExactPatchRef } }
       | {
           readonly kind: "applet";
@@ -96,24 +99,17 @@ export interface AttemptOutcome {
         };
     readonly grader:
       | { readonly by: "mechanical"; readonly accepted?: readonly string[] }
-      | { readonly by: "tutor" | "learner"; readonly rubric?: string }
+      | { readonly by: "program" }
+      | { readonly by: "tutor"; readonly rubric?: string }
+      | { readonly by: "learner"; readonly rubric?: string; readonly accepted?: readonly string[] }
       | {
           readonly by: "checks";
           readonly help: "pump" | "hint" | "correct";
-          readonly checks: readonly {
-            id: string;
-            about: readonly NodeId[];
-            ask: string;
-            shown: string;
-            absent: string;
-            mistaken?: Readonly<Record<string, string>>;
-            hint?: string;
-            corrections?: Readonly<Record<string, string>>;
-          }[];
+          readonly checks: readonly OutcomeCheck[];
           readonly pumps: readonly { text: string; checks: readonly string[] }[];
         };
   };
-  /** A choice option id, a literal short/text answer, the applet query value as JSON, or a speaker-labelled roleplay transcript. */
+  /** A choice key, literal short/text answer, applet query JSON, roleplay transcript, or visible code submission JSON. */
   readonly response: string;
   readonly assessment: {
     readonly correct: boolean;
@@ -137,7 +133,6 @@ export function isAttemptOutcome(value: unknown): value is AttemptOutcome {
     !text(problem.id) ||
     !isContentDigest(problem.digest) ||
     !Array.isArray(problem.about) ||
-    problem.about.length === 0 ||
     !problem.about.every(nodeId) ||
     new Set(problem.about).size !== problem.about.length ||
     !text(problem.prompt) ||
@@ -180,6 +175,25 @@ export function isAttemptOutcome(value: unknown): value is AttemptOutcome {
           (assessment.grader === "mechanical" && chosen.correct === assessment.correct)))
     );
   }
+  if (answer.kind === "short" && grader.by === "learner")
+    return (
+      text(grader.rubric) &&
+      (grader.accepted === undefined ||
+        (Array.isArray(grader.accepted) && grader.accepted.length > 0 && grader.accepted.every(text))) &&
+      (dontKnow ||
+        assessment.grader === "learner" ||
+        (assessment.grader === "mechanical" &&
+          assessment.correct === true &&
+          (response.trim() === grader.rubric.trim() ||
+            (Array.isArray(grader.accepted) &&
+              grader.accepted.some(
+                (accepted: string) =>
+                  accepted.normalize("NFKC").trim().replace(/\s+/gu, " ").toLocaleLowerCase() ===
+                  response.normalize("NFKC").trim().replace(/\s+/gu, " ").toLocaleLowerCase(),
+              )))))
+    );
+  if (answer.kind === "short" && grader.by === "program")
+    return Object.keys(grader).length === 1 && (dontKnow || assessment.grader === "mechanical");
   if (answer.kind === "short")
     return (
       grader.by === "mechanical" &&
@@ -202,6 +216,19 @@ export function isAttemptOutcome(value: unknown): value is AttemptOutcome {
       return false;
   } else if (answer.kind === "roleplay") {
     if (!object(answer.material) || !text(answer.material.id) || !exactRef(answer.material.revision)) return false;
+  } else if (answer.kind === "code") {
+    if (
+      answer.material !== undefined &&
+      (!object(answer.material) || !text(answer.material.id) || !exactRef(answer.material.revision))
+    )
+      return false;
+    if (
+      answer.feedback !== undefined &&
+      answer.feedback !== "on-run" &&
+      answer.feedback !== "on-submit" &&
+      answer.feedback !== "hidden"
+    )
+      return false;
   } else if (answer.kind !== "text") return false;
   if (grader.by === "tutor" || grader.by === "learner")
     return optional(grader.rubric) && (dontKnow || assessment.grader === grader.by);
@@ -213,9 +240,9 @@ export function isAttemptOutcome(value: unknown): value is AttemptOutcome {
     (c: unknown) =>
       object(c) &&
       text(c.id) &&
-      text(c.ask) &&
-      text(c.shown) &&
-      text(c.absent) &&
+      (c.kind === "test"
+        ? answer.kind === "code"
+        : c.kind === undefined && text(c.ask) && text(c.shown) && text(c.absent)) &&
       Array.isArray(c.about) &&
       c.about.length > 0 &&
       c.about.every((node: unknown) => nodeId(node) && about.has(node)),
@@ -229,7 +256,7 @@ export function isAttemptOutcome(value: unknown): value is AttemptOutcome {
     (dontKnow ||
       // Decision outages can delegate the whole assessment to the tutor.
       assessment.grader === "tutor" ||
-      (assessment.grader === "decision" &&
+      (assessment.grader === (checks.every((c) => c.kind === "test") ? "mechanical" : "decision") &&
         results(final) &&
         (assessment.helped === undefined || results(assessment.helped)) &&
         assessment.correct ===
@@ -239,28 +266,6 @@ export function isAttemptOutcome(value: unknown): value is AttemptOutcome {
           })))
   );
 }
-/** Guards validate the supported payload, including the captured grading invariants. */
-export function isRecallOutcome(value: unknown): value is RecallOutcome {
-  if (!object(value) || value.kind !== "recall" || !object(value.card) || !object(value.grade)) return false;
-  const { card, grade } = value;
-  return (
-    text(card.id) &&
-    typeof card.front === "string" &&
-    typeof card.back === "string" &&
-    Array.isArray(card.nodes) &&
-    card.nodes.length > 0 &&
-    card.nodes.every(nodeRef) &&
-    new Set(card.nodes.map((node) => node.node)).size === card.nodes.length &&
-    text(grade.id) &&
-    grade.cardId === card.id &&
-    isObservationTimestamp(grade.gradedAt) &&
-    text(grade.answer) &&
-    typeof grade.grade === "string" &&
-    ["again", "hard", "good", "easy"].includes(grade.grade) &&
-    !(grade.answer.trim() === card.back.trim() && grade.grade === "again")
-  );
-}
-
 export function isQuizOutcome(value: unknown): value is QuizOutcome {
   if (
     !object(value) ||
@@ -320,25 +325,13 @@ export function isQuizOutcome(value: unknown): value is QuizOutcome {
   );
 }
 
-/** The existing verbatim unaided-card rule, recomputed from the attempt's content. */
-export function recallUnaided(card: Pick<RecallOutcome["card"], "front" | "back">): boolean {
-  const normalize = (value: string) => value.trim().toLocaleLowerCase().replace(/\s+/g, " ");
-  const front = normalize(card.front);
-  const back = normalize(card.back);
-  const leaksAnswer = back.length > 0 && front.includes(back);
-  const offersCandidates = /(^|\n)\s*(?:[a-d][).]|[-*•])\s+/i.test(card.front) || /\bwhich of\b/i.test(card.front);
-  return !leaksAnswer && !offersCandidates;
-}
-
 export interface OriginalAttempt {
   readonly at: string;
   readonly payload: Demonstration;
 }
 
-function checkNote(
-  check: { shown: string; absent: string; mistaken?: Readonly<Record<string, string>> },
-  { outcome, error }: CheckResult,
-): string {
+function checkNote(check: OutcomeCheck, { outcome, error }: CheckResult): string {
+  if ("kind" in check) return `${check.id}: ${outcome === "shown" ? "passed" : "failed"}`;
   if (outcome === "shown") return `Shown: ${check.shown}`;
   if (outcome === "absent") return `Not taken up: ${check.absent}`;
   if (outcome === "skipped") return "Set aside: I can't say";
@@ -356,7 +349,7 @@ export function problemAttempts(outcome: AttemptOutcome, at: string): readonly O
         item: problem.id,
         node: { node, provenance: { ...outcome.revision } },
         outcome: "dont-know",
-        unaided: !assessment.aided,
+        unaided: problem.answer.kind !== "choice" && !assessment.aided,
         grader: "learner",
         task: problem.prompt,
         response,
@@ -392,8 +385,16 @@ export function problemAttempts(outcome: AttemptOutcome, at: string): readonly O
             outcome: result,
             unaided: beforeHelp && !assessment.aided,
             grader: result === "dont-know" ? "learner" : assessment.grader,
-            task: [problem.prompt, ...checks.map((check) => `Check: ${check.ask}`)].join("\n"),
-            response: [response, ...results.map(({ check, result }) => checkNote(check, result))].join("\n"),
+            task:
+              problem.answer.kind === "code" && problem.answer.feedback === "hidden"
+                ? problem.prompt
+                : [problem.prompt, ...checks.map((check) => `Check: ${"kind" in check ? check.id : check.ask}`)].join(
+                    "\n",
+                  ),
+            response:
+              problem.answer.kind === "code" && problem.answer.feedback === "hidden"
+                ? response
+                : [response, ...results.map(({ check, result }) => checkNote(check, result))].join("\n"),
           },
         };
       };
@@ -411,7 +412,7 @@ export function problemAttempts(outcome: AttemptOutcome, at: string): readonly O
       item: problem.id,
       node: { node, provenance: { ...outcome.revision } },
       outcome: assessment.correct ? "success" : "failure",
-      unaided: !assessment.aided,
+      unaided: problem.answer.kind !== "choice" && !assessment.aided,
       grader: assessment.grader,
       task: choice ? `${problem.prompt}\n${choice.map(({ label }) => `- ${label}`).join("\n")}` : problem.prompt,
       response: answer,
@@ -420,23 +421,7 @@ export function problemAttempts(outcome: AttemptOutcome, at: string): readonly O
 }
 
 /** Pure scoring over captured values; no current Material or graph read can rewrite an attempt. */
-export function practiceAttempts(outcome: RecallOutcome | QuizOutcome): readonly OriginalAttempt[] {
-  if (outcome.kind === "recall") {
-    const { card, grade } = outcome;
-    return card.nodes.map((node) => ({
-      at: grade.gradedAt,
-      payload: {
-        kind: "demonstration",
-        item: card.id,
-        node: { node: node.node, provenance: { ...node.provenance } },
-        outcome: grade.grade === "again" ? "failure" : "success",
-        unaided: recallUnaided(card),
-        grader: grade.answer.trim() === card.back.trim() ? "mechanical" : "learner",
-        task: card.front,
-        response: grade.answer,
-      },
-    }));
-  }
+export function practiceAttempts(outcome: QuizOutcome): readonly OriginalAttempt[] {
   return outcome.questions.flatMap<OriginalAttempt>((question) => {
     const response = outcome.responses.find(({ questionId }) => questionId === question.id);
     if (response === undefined) return [];

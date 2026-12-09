@@ -1,10 +1,16 @@
 import { renderSpeech } from "@mmon-co/ncept-core/theory/speaker";
 /* eslint-disable require-yield -- Chat setup is a zero-effect synchronous Program. */
 import {
+  provenanceOf,
   lastMetadataContribution,
   metadataSetsForEntity,
   NODE_CRITERION_PROPERTY,
   NODE_LABEL_PROPERTY,
+  PEDAGOGY_OPENING_PROPERTY,
+  PEDAGOGY_FIRST_MESSAGE_PROPERTY,
+  nodeCascadedProperty,
+  nodeGuidance,
+  route,
   type NodeId,
 } from "@mmon-co/ncept-core/patch";
 import type { Program } from "@mmon-co/ncept-core/observations";
@@ -15,10 +21,14 @@ import { isDefaultObservation, isMemory, memoryDefault, type DefaultState } from
 import { skillBody, skillResources, skillsForMode, tutorSystemPrompt } from "./skills.js";
 import { catalogToolsForMode } from "./catalog.js";
 import { evaluationContext, evaluateWatchedReply } from "./evaluation.js";
+import { lessonOpening, openingLanguage } from "./opening.js";
+import { nodeReviewSchedule } from "./path.js";
+import { defaultQueryTokens } from "./tags.js";
+import { graphDraftBatch } from "./graph-draft-batch.js";
 const COMMON_CONCEPT_PATCH_PROPERTY = "app:common-concept";
 
 const RAISE_WHEN_PROPERTY = "pedagogy:raise-when";
-const COMMON_CONCEPT_DOCUMENT_URL = "/ncept/playgrounds/document?material=";
+const DOCS_URL_PROPERTY = "app:docs-url";
 
 type ProductDocument = {
   readonly node: NodeId;
@@ -35,7 +45,7 @@ type Recommendation = ProductDocument & {
 function metadataValue(ctx: ChatContext<DefaultState>, node: NodeId, property: string): unknown {
   const candidates = metadataSetsForEntity(ctx.graph, { kind: "node", id: node }).flatMap((set) => {
     if (!(property in set.properties)) return [];
-    const source = ctx.graph.provenance.metadataProperties[set.id]?.[property]?.at(-1);
+    const source = provenanceOf(ctx.graph.provenance.metadataProperties, set.id)?.[property]?.at(-1);
     if (source === undefined) throw new Error(`Missing provenance for ${property} on ${node}`);
     return [{ value: set.properties[property], source }];
   });
@@ -51,7 +61,7 @@ function officialDocuments(ctx: ChatContext<DefaultState>): ProductDocument[] {
   return ctx.graph.nodes.flatMap(({ id }) => {
     if (
       !id.startsWith("node-mmon-") ||
-      !ctx.graph.provenance.nodes[id]?.some(({ patch }) => officialPatches.has(patch.identity))
+      !provenanceOf(ctx.graph.provenance.nodes, id)?.some(({ patch }) => officialPatches.has(patch.identity))
     )
       return [];
     const label = metadataValue(ctx, id, NODE_LABEL_PROPERTY);
@@ -78,6 +88,26 @@ function officialDocuments(ctx: ChatContext<DefaultState>): ProductDocument[] {
   });
 }
 
+function docsUrl(ctx: ChatContext<DefaultState>, node: NodeId): string | undefined {
+  const url = metadataValue(ctx, node, DOCS_URL_PROPERTY);
+  return typeof url === "string" && url.trim() !== "" ? url : undefined;
+}
+
+function linkedDocuments(
+  ctx: ChatContext<DefaultState>,
+  documents: readonly ProductDocument[],
+  messages: readonly string[],
+): ProductDocument[] {
+  // The label also recognizes links kept in memory from before the public docs.
+  const labels = new Set(
+    messages.flatMap((text) => [...text.matchAll(/(?<!!)\[([^\]]+)\]\(\s*[^\s)]+[^)]*\)/g)].map((match) => match[1])),
+  );
+  return documents.filter(({ node, label }) => {
+    const url = docsUrl(ctx, node);
+    return labels.has(label) || (url !== undefined && messages.some((text) => text.includes(url)));
+  });
+}
+
 /** Exclude Document links already carried by tutor text, in this conversation or a closed Session. */
 function recommendableAffordances(
   ctx: ChatContext<DefaultState>,
@@ -91,20 +121,38 @@ function recommendableAffordances(
         : [],
     ),
   ];
+  const offered = new Set(linkedDocuments(ctx, documents, told).map(({ node }) => node));
   return documents.flatMap((document) => {
     const state = ctx.state.nodes[document.node];
     const raiseWhen = metadataValue(ctx, document.node, RAISE_WHEN_PROPERTY);
-    const documentUrl = `${COMMON_CONCEPT_DOCUMENT_URL}${encodeURIComponent(document.documentId)}`;
+    const documentUrl = docsUrl(ctx, document.node);
     if (
+      documentUrl === undefined ||
       state === undefined ||
       state.featureUses.length !== 0 ||
       typeof raiseWhen !== "string" ||
       raiseWhen.trim() === "" ||
-      told.some((text) => text.includes(documentUrl))
+      offered.has(document.node)
     )
       return [];
     return [{ ...document, raiseWhen, documentUrl }];
   });
+}
+
+/** Only an unambiguous official title can identify the intended link. */
+export function officialDocumentLinks(ctx: ChatContext<DefaultState>) {
+  const links = new Map<string, { url: string; materialUrl: string }>();
+  const seen = new Set<string>();
+  for (const { node, label, documentId } of officialDocuments(ctx)) {
+    if (seen.has(label)) {
+      links.delete(label);
+      continue;
+    }
+    seen.add(label);
+    const url = docsUrl(ctx, node);
+    if (url) links.set(label, { url, materialUrl: "/ncept/playgrounds/document?material=" + documentId });
+  }
+  return links;
 }
 
 export function documentListing(ctx: ChatContext<DefaultState>) {
@@ -138,8 +186,85 @@ function scopedMemory(ctx: ChatContext<DefaultState>): string {
   });
   const text = lines.join("\n");
   return text.length > MEMORY_PREFETCH_LIMIT
-    ? `${text.slice(0, MEMORY_PREFETCH_LIMIT)}\n… (truncated; use theory {name:'memory',input:{node}} for the rest)`
+    ? `${text.slice(0, MEMORY_PREFETCH_LIMIT)}\n… (truncated; use the memory tool for the rest)`
     : text;
+}
+
+function tutorOpening(ctx: ChatContext<DefaultState>): string | undefined {
+  if (!ctx.opening) return undefined;
+  const here = ctx.lesson?.here;
+  const nodes = here?.nodes ?? [];
+  const lesson =
+    here &&
+    lessonOpening(
+      ctx.graph,
+      nodes,
+      ctx.missions?.find(({ id }) => id === here.mission.id),
+      here,
+    );
+  return [
+    "Initial tutor-led turn (host context, not learner speech). " +
+      (lesson?.instruction ?? "Begin this Session in its selected mode."),
+    openingLanguage(ctx.opening.latestLearnerMessage),
+    lesson === undefined ? undefined : "Lesson opening facts: " + JSON.stringify(lesson.facts),
+    nodes.length === 0
+      ? undefined
+      : "Authored Node openings (context for when each Node is reached; firstMessage is addressed to the learner): " +
+        JSON.stringify(
+          nodes.map((node) => ({
+            node,
+            firstAction: nodeCascadedProperty(ctx.graph, node, PEDAGOGY_OPENING_PROPERTY),
+            firstMessage: nodeCascadedProperty(ctx.graph, node, PEDAGOGY_FIRST_MESSAGE_PROPERTY),
+          })),
+        ),
+  ]
+    .filter(Boolean)
+    .join("\n");
+}
+
+/** Pool the focus Nodes' cascaded guidance by origin, keeping the Nodes each entry reaches. */
+function lessonGuidance(graph: ChatContext<DefaultState>["graph"], nodes: readonly NodeId[]) {
+  const pooled = new Map<string, { text: string; nodes: NodeId[] }>();
+  for (const node of nodes)
+    for (const { text, origin } of nodeGuidance(graph, node)) {
+      const key = `${origin.metadataSet}#${origin.entryIndex}`;
+      const entry = pooled.get(key) ?? { text, nodes: [] };
+      entry.nodes.push(node);
+      pooled.set(key, entry);
+    }
+  return pooled.size ? [...pooled.values()] : undefined;
+}
+
+function dueNodes(ctx: ChatContext<DefaultState>) {
+  const { graph, state, entry } = ctx;
+  const due = defaultQueryTokens["review:due"](state, graph);
+  const fading = defaultQueryTokens["review:fading"](state, graph);
+  if (due.size === 0 && fading.size === 0) return [];
+
+  const here = ctx.lesson?.here;
+  const focus = new Set(here?.nodes);
+  const prerequisites = new Set<NodeId>();
+  for (const node of focus) {
+    const result = route(graph, node);
+    if (result.kind === "found") for (const { id } of result.nodes) if (!focus.has(id)) prerequisites.add(id);
+  }
+  const missionId = here?.mission.id ?? (entry?.kind === "mission" ? entry.id : undefined);
+  const mission = ctx.missions?.find(({ id }) => id === missionId);
+  const scope = new Set([...ctx.about, ...(mission?.nodes ?? []), ...prerequisites]);
+  const retrievability = (node: NodeId) => state.nodes[node]?.schedule?.retrievability ?? 1;
+  return [...scope]
+    .filter((node) => due.has(node) || fading.has(node))
+    .sort((a, b) => retrievability(a) - retrievability(b) || a.localeCompare(b))
+    .map((node) => {
+      const label = nodeCascadedProperty(graph, node, NODE_LABEL_PROPERTY);
+      return {
+        node,
+        label: typeof label === "string" ? label : node,
+        status: fading.has(node) ? "fading" : "due",
+        ...(fading.has(node) && prerequisites.has(node) ? { fadingPrerequisiteOfHere: true } : {}),
+        ...(nodeReviewSchedule(graph, node).kind === "interval" ? { interval: true } : {}),
+      };
+    });
 }
 
 function* setup(
@@ -148,32 +273,51 @@ function* setup(
 ): Program<ChatSetup<DefaultState>> {
   for (const node of ctx.about)
     if (!ctx.graph.nodes.some(({ id }) => id === node)) throw new Error(`Missing Node ${node}`);
+  const { here, ...progress } = ctx.lesson ?? {};
+  const { position: _position, ...lesson } = here ?? {};
   const prompt = tutorSystemPrompt(mode);
+  const { documents, candidates } = documentListing(ctx);
+  const offered = linkedDocuments(ctx, documents, ctx.tutorMessages ?? []);
+  const retention = dueNodes(ctx);
+  const missions = ctx.missions?.map(({ clearedLessonNodes: _clearedLessonNodes, plan: _plan, ...mission }) => mission);
+  const entry = ctx.entry;
+  const missionId = entry?.kind === "checkpoint" ? entry.missionId : entry?.kind === "mission" ? entry.id : undefined;
+  const plan = here === undefined ? ctx.missions?.find(({ id }) => id === missionId)?.plan : undefined;
   return {
     prompt,
     context: [
       ...evaluationContext(ctx),
+      tutorOpening(ctx),
+      offered.length
+        ? `Application help already offered in this Session (once-only asides):\n${JSON.stringify(offered)}\nKeep subsequent replies on the learner's task unless they ask for more application help.`
+        : !ctx.opening && candidates.length
+          ? "If the learner's current message matches a cue, briefly link its guide alongside the answer:\n" +
+            candidates.map(({ raiseWhen, label, documentUrl }) => `${raiseWhen} [${label}](${documentUrl})`).join("\n")
+          : undefined,
       ctx.about.length
-        ? `This Session is attached to ${ctx.about.join(", ")}. Current Node memory (other Sessions' spans and Records; use theory {name:'memory',input:{node}} for more):\n\n${scopedMemory(ctx) || "(none)"}`
+        ? `This Session is attached to ${ctx.about.join(", ")}. Current Node memory (other Sessions' spans and Records; use the memory tool for more):\n\n${scopedMemory(ctx) || "(none)"}`
         : "This Session is attached to no Nodes; name Nodes explicitly where a tool needs them.",
       ...(ctx.entry === undefined ? [] : [`Session opening (host-resolved facts):\n${JSON.stringify(ctx.entry)}`]),
-      ...(ctx.missions?.length ? [`Current Missions (context data):\n${JSON.stringify(ctx.missions)}`] : []),
-      ...(ctx.entry?.kind === "review"
-        ? [`Current Review (frozen batch; check retention, not teach):\n${JSON.stringify(ctx.entry)}`]
-        : []),
-      ...(ctx.lesson === undefined
+      ...(missions?.length ? [`Current Missions (context data):\n${JSON.stringify(missions)}`] : []),
+      plan === undefined ? undefined : `Active Mission plan (learner-facing prose):\n${JSON.stringify(plan)}`,
+      retention.length ? `Due and fading Nodes (most overdue first):\n${JSON.stringify(retention)}` : undefined,
+      ...(here === undefined
         ? []
         : [
-            `Current Lesson progress (fixed checklist; current theory reading):\n${JSON.stringify({
-              ...ctx.lesson,
-              completion: ctx.lesson.lesson.nodes.map((node) => ({
+            `Current Lesson progress (current theory reading):\n${JSON.stringify({
+              lesson,
+              guidance: lessonGuidance(ctx.graph, here.nodes),
+              ...progress,
+              completion: here.nodes.map((node) => ({
                 node,
                 query: ctx.state.nodes[node]?.completion.query ?? "no completion set",
                 counts: ctx.state.nodes[node]?.completion.counts ?? [],
               })),
             })}`,
           ]),
-    ].join("\n\n"),
+    ]
+      .filter(Boolean)
+      .join("\n\n"),
     skills: chatSkills(mode),
     tools: catalogToolsForMode(mode ?? "lesson"),
   };
@@ -222,6 +366,7 @@ export const modes = {
     ],
     entry: { required: false, kinds: ["goal", "mission", "target", "checkpoint"] },
     capabilities: catalogCapabilities("charting"),
+    graphDraftBatch,
     switches: [{ mode: "lesson", then: "next", carry: { kind: "brief" } }],
     setup: (ctx) => setup(ctx, "charting"),
   },
@@ -230,14 +375,16 @@ export const modes = {
     frontTab: "map",
     entry: { required: false, kinds: ["goal", "mission"] },
     capabilities: catalogCapabilities("authoring"),
+    graphDraftBatch,
     switches: [],
     setup: (ctx) => setup(ctx, "authoring"),
   },
   lesson: {
     title: CATALOG_MODE_TITLES.lesson,
     frontTab: "document",
-    entry: { required: true, kinds: ["lesson", "review"] },
+    entry: { required: true, kinds: ["mission", "target"] },
     capabilities: catalogCapabilities("lesson"),
+    graphDraftBatch,
     metadataKeys: CATALOG_MODE_METADATA_KEYS.lesson,
     switches: [
       { mode: "lesson", then: "next", carry: { kind: "brief" } },

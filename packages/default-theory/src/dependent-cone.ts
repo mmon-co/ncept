@@ -1,7 +1,7 @@
 import type { NodeId, ResolvedGraph } from "@mmon-co/ncept-core/patch";
 
 /** Share adjacency, not results: each strict cone is independently visited and sorted. */
-export function dependentCones(graph: ResolvedGraph): (node: NodeId) => readonly NodeId[] {
+export function dependentCones(graph: Pick<ResolvedGraph, "edges">): (node: NodeId) => readonly NodeId[] {
   const outgoing = new Map<NodeId, NodeId[]>();
   for (const edge of graph.edges) {
     const neighbors = outgoing.get(edge.from);

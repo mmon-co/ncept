@@ -43,6 +43,7 @@ function fixture() {
               "pedagogy:elaborate": id === "node-untouched",
               "pedagogy:priority": id === "node-base" ? 2 : 0,
               "pedagogy:milestone": id === "node-milestone",
+              ...(id === "node-claimed" ? { "pedagogy:review": { kind: "interval", days: 30 } } : {}),
               "pedagogy:raise-when": "The learner asks for help using the product.",
               ...(id !== "node-detail"
                 ? {}
@@ -99,8 +100,8 @@ function fixture() {
     metadataSets: resolved.metadataSets.map((set) => ({ ...set, properties: track(set.properties) })),
     provenance: {
       ...resolved.provenance,
-      metadataProperties: Object.fromEntries(
-        Object.entries(resolved.provenance.metadataProperties).map(([id, properties]) => [id, track(properties)]),
+      metadataProperties: resolved.provenance.metadataProperties.map(
+        ([id, properties]) => [id, track(properties)] as const,
       ),
     },
   };
@@ -228,9 +229,18 @@ function storedOutput() {
     validUntil: "2026-11-04T00:00:00.000Z",
   });
   outcome({
-    kind: "recall",
-    card: { id: "card-base", front: "Explain the base", back: "An explanation", nodes: [nodeRef("node-base")] },
-    grade: { id: "grade-base", cardId: "card-base", gradedAt: now, answer: "An explanation", grade: "good" },
+    kind: "attempt",
+    problem: {
+      id: "card-base",
+      digest: ref.digest,
+      about: ["node-base"],
+      prompt: "Explain the base",
+      answer: { kind: "short" },
+      grader: { by: "learner", rubric: "An explanation", accepted: ["An explanation"] },
+    },
+    revision: ref,
+    response: "An explanation",
+    assessment: { correct: true, grader: "mechanical" },
   });
   outcome({
     kind: "quiz",

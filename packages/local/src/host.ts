@@ -25,6 +25,7 @@ export interface Proposal {
   readonly title: string;
   readonly description: string;
   readonly detail: unknown;
+  readonly defaultAccepted?: boolean;
 }
 export type Confirm = (proposal: Proposal) => Promise<boolean>;
 export type ModeSwitch = ModeSwitchDefault & Readonly<{ entry?: ModeEntry }>;
@@ -47,11 +48,13 @@ export interface HostSession {
   readonly mode: string;
   readonly entry?: ModeEntry;
 }
+export type DueCheckIn = Readonly<{ milestone?: NodeId; required: boolean; final?: true }>;
 export interface MissionReading {
   readonly mission: Mission;
   readonly run: MissionRunReading;
   readonly next: readonly LessonReading[];
   readonly path?: MissionPathReading;
+  readonly checkIn?: DueCheckIn;
 }
 export interface HostReading {
   readonly missions: readonly MissionReading[];
@@ -78,16 +81,16 @@ export type SessionOpening = Readonly<{ mode: string; entry?: ModeEntry; resume?
   Readonly<{
     skip?:
       | { mission: string; kind: "skip-lesson" }
-      | { mission: string; kind: "skip-to"; stop: Pick<LessonReading, "kind" | "number" | "checkpoint"> };
+      | { mission: string; kind: "skip-to"; stop: Pick<LessonReading, "kind" | "number"> };
   }>;
 /** Learner entry controls; resolved against current Profile state by its writing tutor. */
 export type SessionIntent =
   | Readonly<{ kind: "skip-lesson"; missionId: string }>
-  | Readonly<{ kind: "skip-to"; missionId: string; stop: Pick<LessonReading, "kind" | "number" | "checkpoint"> }>
+  | Readonly<{ kind: "skip-to"; missionId: string; stop: Pick<LessonReading, "kind" | "number"> }>
   | Readonly<{ kind: "continue" | "revise-lesson" | "revise-route"; missionId: string }>
   | Readonly<{ kind: "tell-tutor"; missionId: string; request: string }>
-  | Readonly<{ kind: "new-mission" | "review" }>;
-/** The current learning state refuses this entry; retrying startup cannot admit it. */
+  | Readonly<{ kind: "new-mission" }>;
+/** The current learning state refuses this entry. */
 export class SessionEntryRefused extends Error {
   override readonly name = "SessionEntryRefused";
 }
@@ -101,8 +104,10 @@ export interface Host {
     open(input: SessionOpening): Promise<HostSession>;
     begin(intent: SessionIntent): Promise<HostSession>;
     turn(session: HostSession, input: Readonly<{ learnerMessage?: string }>): Promise<HostChatSetup>;
-    /** After the conversation stops, close a completed Lesson and return its next surface. */
-    settle(session: HostSession): Promise<ModeSwitch | undefined>;
+    /** End admission immediately, leaving Theory judgments pending. */
+    end(session: HostSession): Promise<void>;
+    /** Finish pending Theory closes without holding up other Session operations. */
+    closePending(): Promise<void>;
     close(session: HostSession): Promise<void>;
   };
   readonly missions: {
@@ -116,7 +121,20 @@ export interface Host {
     pull(address: string): Promise<ExactPatchRef>;
     signIn(): Promise<void>;
     publish(
-      input: Readonly<{ patch: ExactPatchRef; version: string; title: string; description?: string }>,
+      input: Readonly<{
+        patch: ExactPatchRef;
+        version: string;
+        title: string;
+        description?: string;
+        missions?: readonly string[];
+      }>,
+    ): Promise<HubRelease>;
+    /**
+     * Publish one Mission's map (its targets and their prerequisites) as a new Hub release and
+     * return its link. Unlisted unless asked otherwise; signs in first when needed.
+     */
+    share(
+      input: Readonly<{ mission: string; title: string; visibility?: "public" | "unlisted"; signIn?: false }>,
     ): Promise<HubRelease>;
     exportTo(destination: "web"): Promise<void>;
     importFrom(source: "web"): Promise<ImportResult>;
@@ -145,5 +163,7 @@ export interface OpenHostOptions<S> {
   readonly theories: readonly Theory<S>[];
   readonly model: Model;
   readonly confirm: Confirm;
+  /** Receives failures from the background recovery sweep. */
+  readonly onCloseError?: (error: unknown) => void;
 }
 export { openHost } from "./learning.js";

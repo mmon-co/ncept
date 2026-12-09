@@ -1,5 +1,13 @@
 import { expect, test } from "bun:test";
-import { PatchCompileError, resolvePatchBundle, type ExactPatchRef, type PatchRevision } from "../../src/patch";
+import {
+  provenanceOf,
+  PatchCompileError,
+  resolvePatchBundle,
+  resolvePatchBundleWithVariants,
+  type ExactPatchRef,
+  type Material,
+  type PatchRevision,
+} from "../../src/patch";
 
 function root(operations: PatchRevision["delta"]["operations"]): PatchRevision {
   return {
@@ -78,7 +86,7 @@ test("ordered resolution applies an exact diamond dependency once and the termin
   });
 
   expect(resolved.patchOrder).toEqual([shared.ref, first.ref, second.ref, curriculum.ref]);
-  expect(resolved.provenance.nodes["node-shared"]).toEqual([{ patch: shared.ref, operationIndex: 0 }]);
+  expect(provenanceOf(resolved.provenance.nodes, "node-shared")).toEqual([{ patch: shared.ref, operationIndex: 0 }]);
 });
 
 test("resolution rejects incompatible exact revisions and dependency cycles with typed errors", () => {
@@ -162,7 +170,7 @@ test("compatible property contributions merge in Patch order without dropping ea
       },
     },
   ]);
-  expect(resolved.provenance.metadataSets["metadata-shared"]).toEqual([
+  expect(provenanceOf(resolved.provenance.metadataSets, "metadata-shared")).toEqual([
     { patch: foundation.ref, operationIndex: 1 },
     { patch: contribution.ref, operationIndex: 1 },
   ]);
@@ -331,12 +339,163 @@ test("exact masks suppress only their targeted entity and metadata contributions
       },
     },
   ]);
-  expect(resolved.provenance.metadataProperties["metadata-shared"]?.["display:label"]).toEqual([
+  expect(provenanceOf(resolved.provenance.metadataProperties, "metadata-shared")?.["display:label"]).toEqual([
     { patch: reconciliation.ref, operationIndex: 3 },
   ]);
-  expect(resolved.provenance.metadataProperties["metadata-shared"]?.["pedagogy:lesson"]).toEqual([
+  expect(provenanceOf(resolved.provenance.metadataProperties, "metadata-shared")?.["pedagogy:lesson"]).toEqual([
     { patch: source.ref, operationIndex: 5 },
   ]);
+});
+
+test("masking a Node removes what cannot stand without it, including what a later base revision adds", () => {
+  const material = (id: string, about: Material["about"]): Material => ({
+    playground: "document",
+    type: "markdown",
+    id,
+    about,
+    content: { kind: "blob", hash: `sha256:${"e".repeat(64)}`, mediaType: "text/markdown" },
+    meta: {},
+  });
+  const graphOf = (extra: PatchRevision["delta"]["operations"], fill: string) =>
+    based(
+      ref("patch-source", fill),
+      [],
+      [
+        { kind: "add-node", node: { id: "node-placement" } },
+        { kind: "add-node", node: { id: "node-first" } },
+        { kind: "add-edge", edge: { id: "edge-placement-first", from: "node-placement", to: "node-first" } },
+        {
+          kind: "add-metadata-set",
+          metadataSet: {
+            id: "metadata-edge",
+            subjects: [{ kind: "edge", id: "edge-placement-first" }],
+            properties: { "display:label": "Placement first" },
+          },
+        },
+        {
+          kind: "add-metadata-set",
+          metadataSet: {
+            id: "metadata-both",
+            subjects: [
+              { kind: "node", id: "node-placement" },
+              { kind: "node", id: "node-first" },
+            ],
+            properties: { "pedagogy:lesson": "Both" },
+          },
+        },
+        { kind: "add-material", material: material("placement-only", ["node-placement"]) },
+        { kind: "add-material", material: material("placement-and-first", ["node-placement", "node-first"]) },
+        {
+          kind: "define-tag",
+          tag: {
+            name: "start",
+            nodes: ["node-placement", "node-first"],
+            edges: ["edge-placement-first"],
+            metadataSets: [],
+          },
+        },
+        ...extra,
+      ],
+    );
+  const source = graphOf([], "c");
+  const mask = { source: source.ref, operationIndex: 0, entity: { kind: "node", id: "node-placement" } } as const;
+  const edition = based(ref("patch-edition", "d"), [source.ref], [{ kind: "mask-contribution", mask }]);
+
+  const resolved = resolvePatchBundle({ terminal: edition.ref, revisions: [edition, source] });
+  expect(resolved.nodes).toEqual([{ id: "node-first" }]);
+  expect(resolved.edges).toEqual([]);
+  expect(resolved.metadataSets).toEqual([
+    { id: "metadata-both", subjects: [{ kind: "node", id: "node-first" }], properties: { "pedagogy:lesson": "Both" } },
+  ]);
+  expect(resolved.materials.map(({ id, about }) => ({ id, about }))).toEqual([
+    { id: "placement-and-first", about: ["node-first"] },
+  ]);
+  expect(resolved.tags.find(({ name }) => name === "start")).toMatchObject({ nodes: ["node-first"], edges: [] });
+
+  // A newer release adds another Edge to the removed Node; the one mask still covers it.
+  const newer = graphOf(
+    [
+      { kind: "add-node", node: { id: "node-second" } },
+      { kind: "add-edge", edge: { id: "edge-placement-second", from: "node-placement", to: "node-second" } },
+    ],
+    "f",
+  );
+  const notebook = based(ref("patch-personal", "a"), [newer.ref, edition.ref]);
+  const { graph, staleMasks } = resolvePatchBundleWithVariants(
+    { terminal: notebook.ref, revisions: [notebook, source, newer, edition] },
+    [],
+    undefined,
+    new Map([[newer.ref.identity, newer.ref]]),
+  );
+  expect(staleMasks).toEqual([]);
+  expect(graph.nodes).toEqual([{ id: "node-first" }, { id: "node-second" }]);
+  expect(graph.edges).toEqual([]);
+});
+
+test("a Set keeps its Problem when masking the Problem's only Node", () => {
+  const problem: Material = {
+    playground: "quiz",
+    type: "problem",
+    id: "P",
+    about: ["node-a"],
+    content: { kind: "blob", hash: `sha256:${"e".repeat(64)}`, mediaType: "application/json" },
+    meta: {},
+  };
+  const set: Material = {
+    ...problem,
+    id: "S",
+    type: "set",
+    about: ["node-b"],
+    dependsOn: [{ playground: "quiz", id: "P" }],
+  };
+  const unused = { ...problem, id: "Q" };
+  const source = root([
+    { kind: "add-node", node: { id: "node-a" } },
+    { kind: "add-node", node: { id: "node-b" } },
+    ...[problem, unused, set].map((material) => ({ kind: "add-material" as const, material })),
+  ]);
+  const masked = based(
+    ref("patch-edition", "c"),
+    [source.ref],
+    [
+      {
+        kind: "mask-contribution",
+        mask: {
+          source: source.ref,
+          operationIndex: 0,
+          entity: { kind: "node", id: "node-a" },
+        },
+      },
+    ],
+  );
+  const resolve = (edition: PatchRevision) =>
+    resolvePatchBundle({ terminal: edition.ref, revisions: [source, edition] }).materials;
+  expect(resolve(masked)).toEqual([{ ...problem, about: [] }, set]);
+  expect(resolve(based(ref("patch-edition", "d"), [source.ref]))).toEqual([problem, unused, set]);
+});
+
+test("a selected base that drops a contribution reports the authored mask and retains the edition", () => {
+  const node = { id: "node-branch" } as const;
+  const oldSource = based(ref("patch-source", "8"), [], [{ kind: "add-node", node }]);
+  const newSource = based(ref("patch-source", "9"), [], [{ kind: "add-node", node: { id: "node-new" } }]);
+  const mask = { source: oldSource.ref, operationIndex: 0, entity: { kind: "node", id: node.id } } as const;
+  const retained = based(
+    ref("patch-edition", "a"),
+    [oldSource.ref],
+    [
+      { kind: "mask-contribution", mask },
+      { kind: "add-node", node: { id: "node-edition" } },
+    ],
+  );
+  const notebook = based(ref("patch-personal", "b"), [newSource.ref, retained.ref]);
+  const { graph, staleMasks } = resolvePatchBundleWithVariants(
+    { terminal: notebook.ref, revisions: [notebook, oldSource, newSource, retained] },
+    [],
+    undefined,
+    new Map([[newSource.ref.identity, newSource.ref]]),
+  );
+  expect(staleMasks).toEqual([mask]);
+  expect(graph.nodes).toEqual([{ id: "node-edition" }, { id: "node-new" }]);
 });
 
 // Also replays check 4 (ordinary-Patch strictness) in https://github.com/mlegls/mmon-co/blob/a913d77ebf5b8df3ce82c4f365a629f2384b67bc/docs/attachments/layer-a-variant-over-a-newer-release-of-its-source/index.md.

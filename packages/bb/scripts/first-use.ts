@@ -3,12 +3,17 @@ import { isAbsolute, join, resolve } from "node:path";
 import { composePatch, emptyPatch } from "@mmon-co/ncept-core";
 import { defaultTheory, DEFAULT_THEORY_REF } from "@mmon-co/ncept-default-theory";
 import { openHost, openProfile, openLearningReader } from "@mmon-co/ncept-local";
+import { registerDisposableProject } from "./disposable-projects";
+import { seedCheckIns } from "./check-in-seed";
+import { conceptPluginId } from "./plugin-id";
 
 // Run on the bb server machine after building and installing packages/bb.
 // Creates an unused Profile/project with two Missions, due review and a no-paid tutor.
 const [directory, machine, fresh] = process.argv.slice(2);
 if (!directory || !isAbsolute(directory) || !machine)
-  throw new Error("Usage: bun packages/bb/scripts/first-use.ts <unused-absolute-profile-directory> <machine-id>");
+  throw new Error(
+    "Usage: bun packages/bb/scripts/first-use.ts <unused-absolute-profile-directory> <machine-id> [--check-ins|--empty]",
+  );
 const source = resolve(import.meta.dir, "..");
 const child = Bun.spawn(
   [process.env.BB_CLI || "bb", "concept", "init", directory, "--machine", machine, "--source", source],
@@ -20,7 +25,9 @@ const child = Bun.spawn(
 const output = await new Response(child.stdout).text();
 if (await child.exited) throw new Error("bb concept init failed");
 const setup = JSON.parse(output);
-if (fresh !== "--empty") {
+const captureRun = await registerDisposableProject(setup.projectId, directory);
+if (fresh === "--check-ins") await seedCheckIns(directory);
+else if (fresh !== "--empty") {
   const profile = await openProfile(directory, [defaultTheory]);
   const content = composePatch(emptyPatch(), [
     { kind: "add-node", node: { id: "node-count-liberties" } },
@@ -108,14 +115,14 @@ await writeFile(
     {
       ...settings,
       extensions: [join(source, "scripts/encounter-provider.ts")],
-      defaultProvider: "ncept-bb-scripted",
+      defaultProvider: "concept-bb-scripted",
       defaultModel: "tutor",
     },
     null,
     2,
   ) + "\n",
 );
-if (fresh !== "--empty") {
+if (fresh !== "--empty" && fresh !== "--check-ins") {
   const run = async (args: string[]) => {
     const child = Bun.spawn([process.env.BB_CLI || "bb", ...args], { stdout: "pipe", stderr: "inherit" });
     const output = await new Response(child.stdout).text();
@@ -127,7 +134,7 @@ if (fresh !== "--empty") {
     requestFile,
     JSON.stringify({ projectId: setup.projectId, intent: { kind: "revise-route", missionId: "count-liberties" } }),
   );
-  const past = await run(["plugin", "rpc", "call", "ncept-bb", "open", "--input-file", requestFile, "--json"]);
+  const past = await run(["plugin", "rpc", "call", conceptPluginId, "open", "--input-file", requestFile, "--json"]);
   await run(["thread", "wait", past.threadId, "--status", "idle", "--timeout", "90s", "--json"]);
   await run(["thread", "stop", past.threadId, "--json"]);
   const host = await openHost({
@@ -145,7 +152,7 @@ if (fresh !== "--empty") {
     requestFile,
     JSON.stringify({ projectId: setup.projectId, intent: { kind: "continue", missionId: "count-liberties" } }),
   );
-  const lesson = await run(["plugin", "rpc", "call", "ncept-bb", "open", "--input-file", requestFile, "--json"]);
+  const lesson = await run(["plugin", "rpc", "call", conceptPluginId, "open", "--input-file", requestFile, "--json"]);
   await run(["thread", "wait", lesson.threadId, "--status", "idle", "--timeout", "90s", "--json"]);
   await run(["thread", "tell", lesson.threadId, "Open an aside", "--json"]);
   await run(["thread", "wait", lesson.threadId, "--status", "idle", "--timeout", "90s", "--json"]);
@@ -181,6 +188,7 @@ if (fresh !== "--empty") {
       })),
   ]);
   const child = Bun.spawn(["bun", import.meta.filename, directory + "-fresh", machine, "--empty"], {
+    env: { ...process.env, BB_ENCOUNTER_RUN: captureRun },
     stdout: "pipe",
     stderr: "inherit",
   });
@@ -193,11 +201,23 @@ if (fresh !== "--empty") {
   await writeFile(join(directory, "bb-first-use.json"), JSON.stringify(setup, null, 2) + "\n");
 }
 console.log(JSON.stringify(setup));
-console.log(
-  "bb thread spawn --project " +
-    setup.projectId +
-    " --provider pi --model ncept-bb-scripted/tutor --prompt '/learn Count liberties; remember blue pebble'",
-);
+console.error("After inspection, retain any live project citation under docs/, then run mise run bb:sweep-disposable.");
+if (fresh === "--check-ins") {
+  const entry = join(directory, "bb-check-in-entry.json");
+  const mission = join(directory, "bb-check-in-mission.json");
+  await writeFile(
+    entry,
+    JSON.stringify({ projectId: setup.projectId, intent: { kind: "continue", missionId: "check-in-due" } }),
+  );
+  await writeFile(mission, JSON.stringify({ projectId: setup.projectId, missionId: "check-in-due" }));
+  console.log(`bb plugin rpc call ${conceptPluginId} mission --input-file ${JSON.stringify(mission)} --json`);
+  console.log(`bb plugin rpc call ${conceptPluginId} open --input-file ${JSON.stringify(entry)} --json`);
+} else
+  console.log(
+    "bb thread spawn --project " +
+      setup.projectId +
+      " --provider pi --model concept-bb-scripted/tutor --prompt '/learn Count liberties; remember blue pebble'",
+  );
 console.log(
   "In a worker checkout, finish the source-install.ts wrapper to re-home these Profile sources and the shared plugin to main.\n" +
     "For the Session context row: bb settings experiment threadContextCard true, then press Thread context in the thread pane.",

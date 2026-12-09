@@ -1,7 +1,7 @@
 {
   "name": "@mmon-co/ncept-core",
-  "version": "0.1.0",
-  "license": "MIT",
+  "version": "0.4.1",
+  "license": "Apache-2.0",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/mmon-co/ncept.git",
@@ -25,6 +25,10 @@
     "./patch": {
       "types": "./dist/patch/index.d.ts",
       "default": "./dist/patch/index.js"
+    },
+    "./resource-url": {
+      "types": "./dist/resource-url.d.ts",
+      "default": "./dist/resource-url.js"
     },
     "./observations": {
       "types": "./dist/observations.d.ts",
@@ -57,7 +61,7 @@
     "yaml": "^2.5.0"
   },
   "devDependencies": {
-    "typescript": "5.9.3"
+    "typescript": "6.0.3"
   },
   "engines": {
     "node": ">=20.19.0"

@@ -1,7 +1,7 @@
 import { PatchCompileError } from "./errors.js";
 import { lastMetadataContribution, metadataSetsForEntity } from "./metadata.js";
 import type { ExactPatchRef, MetadataSet, NodeId, SelectedGraph, VisualGraph, VisualProjectionInput } from "./model.js";
-import { NODE_LABEL_PROPERTY } from "./model.js";
+import { provenanceOf, NODE_DESCRIPTION_PROPERTY, NODE_LABEL_PROPERTY } from "./model.js";
 
 function metadataForNode(graph: SelectedGraph, node: NodeId): readonly MetadataSet[] {
   return metadataSetsForEntity(graph, { kind: "node", id: node });
@@ -17,7 +17,7 @@ function property<T extends string | number>(
     graph,
     sets.flatMap((set) => {
       const value = set.properties[key];
-      const source = graph.provenance.metadataProperties[set.id]?.[key]?.at(-1);
+      const source = provenanceOf(graph.provenance.metadataProperties, set.id)?.[key]?.at(-1);
       return accepts(value) && source !== undefined ? [{ value, source }] : [];
     }),
   );
@@ -56,9 +56,13 @@ function effectiveSource(graph: SelectedGraph, node: NodeId): ExactPatchRef {
       NODE_LABEL_PROPERTY,
       (value): value is string => typeof value === "string",
     )?.source ??
-    graph.provenance.nodes[node]?.at(-1)?.patch ??
+    provenanceOf(graph.provenance.nodes, node)?.at(-1)?.patch ??
     graph.terminal
   );
+}
+
+export function nodeDisplayLabel(graph: SelectedGraph, node: NodeId): string | undefined {
+  return stringProperty(graph, metadataForNode(graph, node), NODE_LABEL_PROPERTY);
 }
 
 export function projectVisualGraph(input: VisualProjectionInput): VisualGraph {
@@ -76,9 +80,11 @@ export function projectVisualGraph(input: VisualProjectionInput): VisualGraph {
         `node '${node.id}' is missing ${NODE_LABEL_PROPERTY} metadata`,
       );
     const source = effectiveSource(input.graph, node.id);
+    const description = stringProperty(input.graph, sets, NODE_DESCRIPTION_PROPERTY);
     return {
       id: node.id,
       label,
+      ...(description === undefined ? {} : { description }),
       groupId: source.identity,
       rank: ranks.get(node.id) ?? 0,
       tags: input.tags?.nodes?.[node.id] ?? [],

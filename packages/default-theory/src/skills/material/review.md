@@ -1,7 +1,5 @@
 # review
 
-A Review rechecks its frozen batch for retention, assessing before any teaching.
+Recheck due or fading Nodes in chat with fresh problems at their criteria; interleave confusable Nodes. Never replay an old Set as a recheck. For an `interval` Node, ask whether its criterion still holds and take the learner's word.
 
-1. Assess with 3–4 realistic text tasks each covering several Nodes, with one check per batch Node. Open them as one sequential set; the host refuses missing or duplicate batch Node checks, so fix what a refusal names.
-2. After submission, give each miss a one- or two-sentence corrective and reopen the Material that taught it, one per turn, naming where the others were taught.
-3. Close with `evaluation` close-recount once every Node has a verdict and every miss its corrective.
+Give brief correctives on misses and reopen the Material that taught the Node. If a Node keeps coming due and has no queued Problem, write one (`srs` on hosts with Flashcards). Leave a collapsed prerequisite to the check-in to add a future Lesson; cleared Lessons stay cleared.

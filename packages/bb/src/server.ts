@@ -2,8 +2,9 @@ import { basename } from "node:path";
 import { cliCommand, defineCli, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { hostContract, rpcContract } from "./contract";
 import { entrySchema } from "./entries";
+import { stateName } from "./reading";
 
-export default function ncept(bb: BbPluginApi) {
+export default function concept(bb: BbPluginApi) {
   const host = bb.hosts.experimental_client({ contract: hostContract });
 
   bb.events.on("thread.idle", () => bb.rpc.experimental_invalidate(["learning"]));
@@ -63,6 +64,82 @@ export default function ncept(bb: BbPluginApi) {
     await bb.storage.kv.set("session:" + JSON.stringify([target.hostId, target.directory, session]), threadId);
   }
 
+  // Map parts as composer pills. An id is the project, the kind and the part's own ids, "~"-joined; the tutor
+  // receives what `resolve` returns when the message is sent.
+  async function learnMap(projectId: string) {
+    const target = await profile(projectId);
+    if (!(await host.call("recognize", { directory: target.directory }, { hostId: target.hostId }))) return null;
+    return host.call("map", { directory: target.directory }, { hostId: target.hostId });
+  }
+  bb.ui.registerMentionProvider({
+    id: "map",
+    label: "Map",
+    async search({ query, projectId }) {
+      const map = projectId ? await learnMap(projectId).catch(() => null) : null;
+      if (!map) return [];
+      const matches = (text: string) => text.toLowerCase().includes(query.toLowerCase());
+      return [
+        ...map.nodes
+          .filter((node) => matches(node.label))
+          .map((node) => ({
+            id: [projectId, "node", node.id].join("~"),
+            title: node.label,
+            subtitle: "Node · " + stateName(node),
+          })),
+        ...map.missions
+          .filter((mission) => matches(mission.statement))
+          .map((mission) => ({
+            id: [projectId, "mission", mission.id].join("~"),
+            title: mission.statement,
+            subtitle: "Mission",
+          })),
+      ].slice(0, 20);
+    },
+    async resolve(itemId) {
+      const [projectId = "", kind, id = "", to = ""] = itemId.split("~");
+      const map = await learnMap(projectId);
+      if (!map) throw new Error("That Profile is no longer a learn project");
+      const node = (id: string) => map.nodes.find((item) => item.id === id);
+      const name = (id: string) => JSON.stringify(node(id)?.label ?? id) + " (" + id + ")";
+      const list = (ids: readonly string[]) => ids.map(name).join(", ") || "nothing";
+      if (kind === "mission") {
+        const mission = map.missions.find((item) => item.id === id);
+        if (!mission) throw new Error("That Mission is no longer in the Profile");
+        return {
+          context:
+            "Mission " +
+            JSON.stringify(mission.statement) +
+            " (id " +
+            mission.id +
+            "). Its Nodes: " +
+            list(mission.cone) +
+            ".",
+        };
+      }
+      if (kind === "edge") {
+        if (!map.edges.some((edge) => edge.from === id && edge.to === to))
+          throw new Error("That Edge is no longer in the graph");
+        return { context: "Edge: " + name(id) + " is needed for " + name(to) + "." };
+      }
+      const found = node(id);
+      if (!found) throw new Error("That Node is no longer in the graph");
+      return {
+        context:
+          "Node " +
+          JSON.stringify(found.label) +
+          " (id " +
+          found.id +
+          ", " +
+          stateName(found) +
+          "). Needs: " +
+          list(map.edges.filter((edge) => edge.to === id).map((edge) => edge.from)) +
+          ". Unlocks: " +
+          list(map.edges.filter((edge) => edge.from === id).map((edge) => edge.to)) +
+          ".",
+      };
+    },
+  });
+
   bb.rpc.register(rpcContract, {
     profiles: async () => {
       // One host lookup per machine and all projects probed together: the badge polls this.
@@ -93,9 +170,36 @@ export default function ncept(bb: BbPluginApi) {
         ),
       };
     },
+    threadProject: async ({ threadId }) => {
+      const thread = await bb.sdk.threads.get({ threadId });
+      const target = await profile(thread.projectId).catch(() => null);
+      const learn =
+        target && (await host.call("recognize", { directory: target.directory }, { hostId: target.hostId }));
+      return learn ? thread.projectId : null;
+    },
+    map: async ({ projectId, missionId }) => {
+      const target = await profile(projectId);
+      return host.call("map", { directory: target.directory, missionId }, { hostId: target.hostId });
+    },
     retire: async ({ projectId, missionId, outcome }) => {
       const target = await profile(projectId);
       return host.call("retire", { directory: target.directory, missionId, outcome }, { hostId: target.hostId });
+    },
+    share: async ({ projectId, missionId, title }) => {
+      const target = await profile(projectId);
+      return host.call("share", { directory: target.directory, missionId, title }, { hostId: target.hostId });
+    },
+    shareSignedIn: async ({ projectId }) => {
+      const target = await profile(projectId);
+      return host.call("shareSignedIn", { directory: target.directory }, { hostId: target.hostId });
+    },
+    shareSignIn: async ({ projectId }) => {
+      const target = await profile(projectId);
+      return host.call("shareSignIn", { directory: target.directory }, { hostId: target.hostId });
+    },
+    pollShareSignIn: async ({ projectId, attempt }) => {
+      const target = await profile(projectId);
+      return host.call("pollShareSignIn", { directory: target.directory, attempt }, { hostId: target.hostId });
     },
     mission: async ({ projectId, missionId }) => {
       const target = await profile(projectId);
@@ -124,16 +228,14 @@ export default function ncept(bb: BbPluginApi) {
         intent.kind === "tell-tutor"
           ? intent.request
           : intent.kind === "new-mission"
-            ? "Let's chart a new Mission."
-            : intent.kind === "review"
-              ? "Let's review."
-              : intent.kind === "revise-lesson"
-                ? "Please rework this lesson; the current approach is not working for me."
-                : intent.kind === "revise-route"
-                  ? "Let's revise the route for this Mission."
-                  : intent.kind === "skip-lesson" || intent.kind === "skip-to"
-                    ? "Let's continue from the stop I skipped to."
-                    : "Let's continue this Mission.";
+            ? "/concept-kickoff Chart a new Mission."
+            : intent.kind === "revise-lesson"
+              ? "/concept-kickoff Rework this Lesson; the learner requested a different approach."
+              : intent.kind === "revise-route"
+                ? "/concept-kickoff Revise the route for this Mission."
+                : intent.kind === "skip-lesson" || intent.kind === "skip-to"
+                  ? "/concept-kickoff Continue from the stop the learner skipped to."
+                  : "/concept-kickoff Continue this Mission.";
       const next = await bb.sdk.threads.spawn({
         projectId,
         environment: environment
@@ -148,7 +250,14 @@ export default function ncept(bb: BbPluginApi) {
               permissionMode: execution.permissionMode,
             }
           : {}),
-        prompt,
+        input: [
+          {
+            type: "text",
+            mentions: [],
+            text: prompt,
+            ...(intent.kind === "tell-tutor" ? {} : { visibility: "agent-only" as const }),
+          },
+        ],
         title: entry.title.slice(0, 200),
         pluginMetadata: entry.resume ? { session: entry.resume } : { intent },
       });
@@ -168,7 +277,7 @@ export default function ncept(bb: BbPluginApi) {
       return entry.success
         ? [
             {
-              name: "NCEPT_BB_ENTRY",
+              name: "CONCEPT_BB_ENTRY",
               value: JSON.stringify(entry.data),
               reason: "Open the requested tutoring Session entry",
             },
@@ -177,16 +286,16 @@ export default function ncept(bb: BbPluginApi) {
     }
     if (typeof metadata.session !== "string") return [];
     const entries = [
-      { name: "NCEPT_BB_SESSION", value: metadata.session, reason: "Adopt this thread's tutoring Session" },
+      { name: "CONCEPT_BB_SESSION", value: metadata.session, reason: "Adopt this thread's tutoring Session" },
     ];
     if (typeof metadata.carryRef === "string")
       entries.push({
-        name: "NCEPT_BB_CARRY_REF",
+        name: "CONCEPT_BB_CARRY_REF",
         value: threadId,
         reason: "Fetch the full Session carry through bb concept carry",
       });
     else if (typeof metadata.carry === "string")
-      entries.push({ name: "NCEPT_BB_CARRY", value: metadata.carry, reason: "Carry context to the next tutor" });
+      entries.push({ name: "CONCEPT_BB_CARRY", value: metadata.carry, reason: "Carry context to the next tutor" });
     return entries;
   });
 
@@ -286,7 +395,16 @@ export default function ncept(bb: BbPluginApi) {
                     permissionMode: execution.permissionMode,
                   }
                 : {}),
-              prompt: request.kickoff || "Continue.",
+              input: [
+                {
+                  type: "text",
+                  mentions: [],
+                  text: request.learnerKickoff
+                    ? (request.kickoff ?? "")
+                    : "/concept-kickoff " + (request.kickoff || "Continue."),
+                  ...(request.learnerKickoff ? {} : { visibility: "agent-only" as const }),
+                },
+              ],
               title: request.title,
               ...(request.aside ? { parentThreadId: previous.id, parentNotifications: "off" as const } : {}),
               pluginMetadata: {
@@ -300,7 +418,13 @@ export default function ncept(bb: BbPluginApi) {
         }),
         associate: cliCommand({
           summary: "Associate this tutoring thread with its pi-owned Session",
-          options: { session: { type: "string", required: true, description: "The Session recorded by ncept-pi" } },
+          options: {
+            session: {
+              type: "string",
+              required: true,
+              description: "The Session recorded by the Common Concept pi extension",
+            },
+          },
           async run(input, ctx) {
             if (!ctx.threadId) throw new Error("Run from a bb thread");
             const thread = await bb.sdk.threads.get({ threadId: ctx.threadId });
@@ -327,7 +451,7 @@ export default function ncept(bb: BbPluginApi) {
         carry: cliCommand({
           summary: "Read a thread's hidden tutoring carry (for the pi extension)",
           options: {
-            thread: { type: "string", required: true, description: "Thread ID supplied by NCEPT_BB_CARRY_REF" },
+            thread: { type: "string", required: true, description: "Thread ID supplied by CONCEPT_BB_CARRY_REF" },
           },
           async run(input) {
             return { exitCode: 0, stdout: JSON.stringify({ carry: await carried(input.options.thread) }) };

@@ -4,9 +4,13 @@ import {
   isRunActiveChange,
   isRunPastEntry,
   isRunRetirement,
+  lessonHere,
+  lessonPosition,
   nodeCascadedProperty,
   readMissionPath,
   readMissionRun,
+  NO_NODE_ALIASES,
+  relativeNodeId,
   retire,
   selectGraph,
   setActive,
@@ -15,20 +19,34 @@ import {
   type LessonProgress,
   type LessonReading,
   type Mission,
+  type MissionPath,
+  type MissionPathReading,
   type MissionRun,
   type ModeEntry,
   type ModeSwitchDefault,
   type NodeId,
   type PatchContent,
+  type Citation,
+  type SemanticOperation,
   type ProfileLogEntry,
   type RunSession,
   type SessionMode,
   type Theory,
   type Tool,
 } from "@mmon-co/ncept-core";
+import {
+  CHECKED_IN_PROPERTY,
+  checkInRequired,
+  pathProperty,
+  sectionCoarseNodes,
+} from "@mmon-co/ncept-default-theory/path";
+import { DEFAULT_THEORY_ID, homeDefaultRecords } from "@mmon-co/ncept-default-theory/state";
+import { join } from "node:path";
+import { lock } from "proper-lockfile";
 import { openProfile } from "./directory.js";
 import { connectHub } from "./hub.js";
 import type {
+  DueCheckIn,
   Host,
   HostChatSetup,
   HostConfig,
@@ -53,16 +71,67 @@ import {
 import { hostTools } from "./host-tools.js";
 import { mechanics } from "./mechanics.js";
 import type { ValidatedProfile } from "./exchange.js";
-import { isSurface, modeEntry } from "./inputs.js";
+import { ENTRY_KINDS, isSurface, modeEntry } from "./inputs.js";
 import { object, parsePiSession } from "./sessions.js";
-import { reviewStop, sessionLength } from "./session-policy.js";
+import { sessionLength } from "./session-policy.js";
 
-function readMissions<S>(
-  view: Awaited<ReturnType<Runtime<S>["snapshot"]>>,
-  complete = false,
-): readonly MissionReading[] {
+type LearningView<S> = Awaited<ReturnType<Runtime<S>["snapshot"]>>;
+
+type CheckInEntry = Extract<ModeEntry, { kind: "checkpoint" }>;
+
+function dueCheckIn<S>(
+  view: LearningView<S>,
+  run: MissionRun,
+  path: MissionPath,
+  reading: MissionPathReading,
+  closed: ReadonlyMap<string, LocalSession>,
+  touches: (surface: string, milestone: NodeId) => boolean,
+): { checkIn: DueCheckIn; entry: CheckInEntry } | undefined {
+  if (run.retired || view.theory.id !== DEFAULT_THEORY_ID) return;
+  const here = lessonHere(reading);
+  const section = here ? reading.sections.indexOf(here.section) : reading.sections.length;
+  const milestone = path.sections[section - 1]?.milestone;
+  const final = !here && milestone !== undefined ? (true as const) : undefined;
+  const required = checkInRequired(view.graph, path, milestone);
+  const stamp = milestone && pathProperty(view.graph, milestone, CHECKED_IN_PROPERTY);
+  let source: { sessionId: string; closedAt: string } | undefined;
+  if (milestone) {
+    for (const past of run.past) {
+      const session = past.kind === "session" ? closed.get(past.session) : undefined;
+      if (!session?.closedAt || (source && session.closedAt <= source.closedAt)) continue;
+      if (!final && typeof stamp === "string" && session.closedAt <= stamp) continue;
+      if (touches(session.surface, milestone)) source = { sessionId: session.id, closedAt: session.closedAt };
+    }
+  }
+  if (!source && !required) return;
+  const context = { ...(milestone === undefined ? {} : { milestone }), ...(final ? { final } : {}) };
+  return {
+    checkIn: { ...context, required },
+    entry: { kind: "checkpoint", missionId: run.mission, ...context, ...source, outcome: { kind: "cleared" } },
+  };
+}
+
+function readMissionStates<S>(view: LearningView<S>, complete = false) {
   const projection = view.theory.project(view.graph, view.state);
-  const sessions = runs(sessionStates(view.profile));
+  const states = sessionStates(view.profile);
+  const sessions = runs(states);
+  const closed = new Map(states.filter(({ closed }) => closed).map((session) => [session.id, session]));
+  let recordNodes: Map<string, Set<NodeId>> | undefined;
+  const touches = (surface: string, node: NodeId) => {
+    if (!recordNodes) {
+      recordNodes = new Map();
+      const { records, current } = homeDefaultRecords(view.graph, view.observations, view.now);
+      for (const record of records) {
+        if (!record.surface) continue;
+        const homes = current.get(record.id);
+        if (!homes?.size) continue;
+        const nodes = recordNodes.get(record.surface) ?? new Set<NodeId>();
+        for (const home of homes) nodes.add(home);
+        recordNodes.set(record.surface, nodes);
+      }
+    }
+    return recordNodes.get(surface)?.has(node) ?? false;
+  };
   return missions(view.profile).map((mission) => {
     const run = missionRun(view.profile, mission.id);
     const context = { graph: view.graph, projection, observations: view.observations, activities: [] };
@@ -74,34 +143,34 @@ function readMissions<S>(
       minutes: sessionLength(localSettings(view.profile)),
       ...(run.retired ? { retired: run.retired } : {}),
     });
-    const itinerary = path ? readMissionPath(path, view.theory, context) : undefined;
+    const itinerary = path && readMissionPath(path, view.theory, context);
+    const due = path && itinerary && dueCheckIn(view, run, path, itinerary, closed, touches);
     const structured = itinerary?.sections.flatMap(({ lessons }) => lessons) ?? [];
-    return {
+    const reading: MissionReading = {
       mission,
       run: readMissionRun(run, sessions, complete ? run.past.length : 20),
       path: itinerary,
-      next: (path?.future ?? [])
-        .filter((stop) => {
-          if (!stop.checkpoint || stop.checkpoint.required) return true;
-          const progress = view.theory.progress(view.graph, projection, stop.nodes);
-          return stop.nodes.some((node) => !progress[node] || progress[node].status === "open");
-        })
-        .map((lesson, index) => ({
-          ...(structured.find(
-            (item) =>
-              item.kind === lesson.kind &&
-              item.tag === lesson.tag &&
-              JSON.stringify(item.nodes) === JSON.stringify(lesson.nodes),
-          ) ?? { ...lesson, number: index + 1, cleared: false }),
-          name:
-            lesson.name ??
-            lesson.nodes.map((node) => stringProperty(view.graph, node, "display:label", node)).join(", "),
-        })),
+      ...(due ? { checkIn: due.checkIn } : {}),
+      next: (path?.future ?? []).map((lesson, index) => ({
+        ...(structured.find(
+          (item) =>
+            item.kind === lesson.kind &&
+            item.tag === lesson.tag &&
+            JSON.stringify(item.nodes) === JSON.stringify(lesson.nodes),
+        ) ?? { ...lesson, number: index + 1, cleared: false }),
+        name:
+          lesson.name ?? lesson.nodes.map((node) => stringProperty(view.graph, node, "display:label", node)).join(", "),
+      })),
     };
+    return { reading, entry: due?.entry };
   });
 }
 
-/** Read current learning state without day processing, receipts, configuration writes or model calls. */
+function readMissions<S>(view: LearningView<S>, complete = false): readonly MissionReading[] {
+  return readMissionStates(view, complete).map(({ reading }) => reading);
+}
+
+/** Read current learning state without day processing, receipts or model calls. */
 export async function openLearningReader<S>(profileDir: string, theories: readonly Theory<S>[]) {
   const profile = await openProfile(profileDir, theories, { readOnly: true });
   const settings = localSettings(await profile.read());
@@ -125,11 +194,22 @@ export async function openLearningReader<S>(profileDir: string, theories: readon
         projection,
         view.graph.nodes.map(({ id }) => id),
       );
-      const dueReview = [...tagIndex(projection)("review:due")];
+      const tagged = tagIndex(projection);
+      const dueReview = [...tagged("review:due")];
+      const frontier = tagged("frontier");
       const label = (id: NodeId) => stringProperty(view.graph, id, "display:label", id);
       return {
+        graph: view.graph,
+        observations: view.observations,
+        now: view.now,
         missions: readMissions(view, true),
-        nodes: view.graph.nodes.map(({ id }) => ({ id, label: label(id), status: progress[id]?.status ?? "open" })),
+        nodes: view.graph.nodes.map(({ id }) => ({
+          id,
+          label: label(id),
+          status: progress[id]?.status ?? "open",
+          frontier: frontier.has(id),
+        })),
+        edges: view.graph.edges.map(({ from, to }) => ({ from, to })),
         dueReview: dueReview.map((id) => ({ id, label: label(id) })),
         sessions: sessionStates(view.profile).map((session) => ({
           ...session,
@@ -142,22 +222,57 @@ export async function openLearningReader<S>(profileDir: string, theories: readon
   };
 }
 
+function lessonAtEntry<S>(
+  session: LocalSession,
+  graph: LearningView<S>["graph"],
+  readings: readonly MissionReading[],
+): LessonProgress["here"] | undefined {
+  const entry = session.entry;
+  const label = (id: NodeId) => stringProperty(graph, id, "display:label", id);
+  if (entry?.kind === "target") {
+    const name = label(entry.node);
+    return {
+      mission: { id: entry.node, statement: name },
+      number: 1,
+      of: 1,
+      name,
+      section: { number: 1, milestone: entry.node, name },
+      nodes: [entry.node],
+    };
+  }
+  if (entry?.kind !== "mission") return;
+  const reading = readings.find(({ mission }) => mission.id === entry.id);
+  if (!reading?.path) return;
+  const here = lessonHere(reading.path);
+  if (!here) return;
+  const { lesson, section } = here;
+  return {
+    mission: { id: reading.mission.id, statement: reading.mission.statement },
+    number: lesson.number,
+    of: reading.path.lessonCount,
+    name: lesson.name ?? lesson.nodes.map(label).join(", "),
+    section: { number: section.number, milestone: section.milestone, name: label(section.milestone) },
+    nodes: lesson.nodes,
+    position: lessonPosition(reading.path, lesson.number),
+  };
+}
+
 function sessionTitle(session: LocalSession, profile: ValidatedProfile, label: (id: NodeId) => string): string {
   const entry = session.entry;
   const mode = session.mode.charAt(0).toUpperCase() + session.mode.slice(1);
   let title = mode;
-  if (entry?.kind === "review") title = "Review · " + entry.nodes.length + " due";
-  else {
+  if (entry?.kind === "checkpoint") {
+    const name = missions(profile).find((mission) => mission.id === entry.missionId)?.statement;
+    title = "Check-in" + (name ? " · " + name : "");
+  } else {
     const name =
-      entry?.kind === "lesson"
-        ? entry.lesson.name
-        : entry?.kind === "mission"
-          ? missions(profile).find((mission) => mission.id === entry.id)?.statement
-          : entry?.kind === "target"
-            ? label(entry.node)
-            : entry?.kind === "goal"
-              ? entry.text
-              : undefined;
+      entry?.kind === "mission"
+        ? missions(profile).find((mission) => mission.id === entry.id)?.statement
+        : entry?.kind === "target"
+          ? label(entry.node)
+          : entry?.kind === "goal"
+            ? entry.text
+            : undefined;
     if (name) title += " · " + name;
   }
   return title.slice(0, 200);
@@ -199,7 +314,7 @@ function missions(profile: ValidatedProfile): readonly Mission[] {
 function runs(sessions: readonly LocalSession[]): readonly RunSession[] {
   return sessions.map((session) => ({
     ref: session.id,
-    open: !session.closed,
+    open: !session.closed && !session.closing,
     ...(session.parent === undefined ? {} : { parent: session.parent }),
   }));
 }
@@ -242,10 +357,24 @@ function runEntries(before: MissionRun, after: MissionRun, at: string): readonly
 export class LearningHost<S> {
   private tail: Promise<unknown> = Promise.resolve();
   private pendingSwitch?: { from: LocalSession; to: ModeSwitch };
-  readonly drafts = new Map<string, { base: string; content: PatchContent }>();
+  private readonly closeJobs = new Map<string, Promise<void>>();
+  readonly drafts = new Map<
+    string,
+    {
+      base: string;
+      content: PatchContent;
+      edits: {
+        operations: readonly SemanticOperation[];
+        targets: readonly NodeId[];
+        citations: readonly Citation[];
+        retractions: readonly string[];
+      };
+    }
+  >();
   constructor(
     readonly runtime: Runtime<S>,
     readonly confirm: OpenHostOptions<S>["confirm"],
+    readonly onCloseError: (error: unknown) => void = (error) => console.error("Session close failed:", error),
   ) {}
   serial<T>(operation: () => Promise<T>): Promise<T> {
     const result = this.tail.then(operation);
@@ -267,7 +396,10 @@ export class LearningHost<S> {
     return state;
   }
   mode(theory: Theory<S>, mode: string, entry?: ModeEntry): SessionMode<S> | undefined {
-    if (entry) modeEntry(entry);
+    if (entry) {
+      modeEntry(entry);
+      if (!ENTRY_KINDS.some((kind) => kind === entry.kind)) throw new Error("Unsupported Session entry");
+    }
     const selected = theory.modes?.[mode];
     if (theory.modes && !selected) throw new Error("Unknown Theory mode: " + mode);
     if (selected && ((selected.entry.required && !entry) || (entry && !selected.entry.kinds.includes(entry.kind))))
@@ -277,54 +409,10 @@ export class LearningHost<S> {
   async missionReadings(): Promise<readonly MissionReading[]> {
     return readMissions(await this.runtime.snapshot());
   }
-  async lessonEntry(missionId: string, number?: number): Promise<ModeEntry> {
-    const view = await this.runtime.snapshot();
-    const reading = (await this.missionReadings()).find(({ mission }) => mission.id === missionId);
-    if (!reading) throw new Error("Unknown Mission");
-    const context = {
-      graph: view.graph,
-      projection: view.theory.project(view.graph, view.state),
-      observations: view.observations,
-      activities: [],
-    };
-    const future = view.theory.path?.({
-      ...context,
-      targets: reading.mission.targets.map(({ node }) => node),
-      past: reading.run.past,
-      now: view.now,
-      minutes: sessionLength(localSettings(view.profile)),
-    });
-    if (!future) throw new Error("Theory provides no Mission path");
-    const path = readMissionPath(future, view.theory, context);
-    const section = path.sections.find(({ lessons }) =>
-      lessons.some(
-        (lesson) => lesson.kind === "lesson" && (number === undefined ? !lesson.cleared : lesson.number === number),
-      ),
-    );
-    const lesson = section?.lessons.find(
-      (lesson) => lesson.kind === "lesson" && (number === undefined ? !lesson.cleared : lesson.number === number),
-    );
-    if (!section || !lesson) throw new Error("No matching Lesson in this Mission");
-    return {
-      kind: "lesson",
-      lesson: {
-        mission: { id: reading.mission.id, statement: reading.mission.statement },
-        number: lesson.number,
-        of: path.lessonCount,
-        name: lesson.name ?? lesson.nodes.map((id) => stringProperty(view.graph, id, "display:label", id)).join(", "),
-        section: {
-          number: section.number,
-          milestone: section.milestone,
-          name: stringProperty(view.graph, section.milestone, "display:label", section.milestone),
-        },
-        nodes: lesson.nodes,
-      },
-    };
-  }
   async reading() {
     const view = await this.runtime.snapshot();
     return {
-      missions: await this.missionReadings(),
+      missions: readMissions(view),
       dueReview: [...tagIndex(view.theory.project(view.graph, view.state))("review:due")],
     };
   }
@@ -335,8 +423,9 @@ export class LearningHost<S> {
     if (exists === create) throw new Error(create ? "Mission already exists" : "Unknown Mission");
     for (const target of mission.targets) {
       if (!view.graph.nodes.some(({ id }) => id === target.node)) throw new Error("Mission target is not in the graph");
-      const source = await this.runtime.snapshot(target.provenance);
-      if (!source.graph.nodes.some(({ id }) => id === target.node))
+      const source = await this.runtime.readPatch(target.provenance, view.profile);
+      const aliases = view.profile.selection.aliases?.nodes ?? NO_NODE_ALIASES;
+      if (!source.graph.nodes.some(({ id }) => relativeNodeId(aliases, id) === target.node))
         throw new Error("Invalid Mission target provenance");
     }
     const event = await this.runtime.event({ kind: "mission", text: mission.statement });
@@ -360,10 +449,15 @@ export class LearningHost<S> {
     );
     return [
       ...event.entries,
-      platform({ kind: "local.session", session: { ...session, closed: true } }, session.surface),
+      platform({ kind: "local.session", session: { ...session, closing: undefined, closed: true } }, session.surface),
     ];
   }
-  private async closingRun(current: LocalSession, profile: ValidatedProfile): Promise<readonly ProfileLogEntry[]> {
+  private markClosing(session: LocalSession): readonly ProfileLogEntry[] {
+    return session.closed || session.closing
+      ? []
+      : [platform({ kind: "local.session", session: { ...session, closing: identity() } }, session.surface)];
+  }
+  private endingRun(current: LocalSession, profile: ValidatedProfile): readonly ProfileLogEntry[] {
     const known = sessionStates(profile);
     const closing = new Set([current.id]);
     for (const id of closing)
@@ -378,24 +472,55 @@ export class LearningHost<S> {
         entries.push(...runEntries(before, result.run, at));
       }
     }
-    for (const session of known) if (closing.has(session.id)) entries.push(...(await this.closing(session)));
+    for (const session of known) if (closing.has(session.id)) entries.push(...this.markClosing(session));
     return entries;
   }
-  async close(session: HostSession): Promise<void> {
+  async end(session: HostSession): Promise<void> {
     const current = await this.current(session);
-    await this.runtime.profile.appendLog(await this.closingRun(current, await this.runtime.profile.read()));
+    await this.runtime.profile.appendLog(this.endingRun(current, await this.runtime.profile.read()));
   }
-  async settle(session: HostSession): Promise<ModeSwitch | undefined> {
-    const current = await this.current(session);
-    if (current.closed || current.mode !== "lesson" || current.entry?.kind !== "lesson") return;
-    if (!(await this.context(current)).lesson?.complete) return;
-    await this.close(current);
-    return {
-      mode: "charting",
-      then: "next",
-      carry: { kind: "brief" },
-      entry: { kind: "mission", id: current.entry.lesson.mission.id },
-    };
+  async closePending(): Promise<void> {
+    const pending = sessionStates(await this.runtime.profile.read()).filter(
+      (session) => !session.closed && session.closing,
+    );
+    const failures: unknown[] = [];
+    for (const session of pending) {
+      const key = session.closing;
+      if (!key) continue;
+      let job = this.closeJobs.get(key);
+      if (!job) {
+        job = (async () => {
+          // The receiving thread's startup sweep may meet the source's background close.
+          // Lock only this close, leaving the Profile writable throughout model calls.
+          const release = await lock(join(this.runtime.profile.dir, ".close-" + encodeURIComponent(key)), {
+            realpath: false,
+            retries: { forever: true, minTimeout: 10, maxTimeout: 100, randomize: true },
+          });
+          try {
+            const before = await this.current(session);
+            if (before.closed || before.closing !== key) return;
+            const entries = await this.closing(before);
+            // Check under the Profile write lock: another process may have resumed it.
+            await this.runtime.profile.appendLog(entries, (profile) =>
+              sessionStates(profile).some(
+                (current) => current.id === session.id && !current.closed && current.closing === key,
+              ),
+            );
+          } finally {
+            await release();
+          }
+        })();
+        this.closeJobs.set(key, job);
+      }
+      try {
+        await job;
+      } catch (error) {
+        failures.push(error);
+      } finally {
+        this.closeJobs.delete(key);
+      }
+    }
+    if (failures.length) throw new AggregateError(failures, "Session close failed");
   }
   async retireMission(id: string, outcome: "achieved" | "abandoned"): Promise<void> {
     const view = await this.runtime.snapshot();
@@ -409,28 +534,14 @@ export class LearningHost<S> {
   }
   async begin(intent: SessionIntent): Promise<HostSession> {
     if (intent.kind === "new-mission") return this.open({ mode: "charting" });
-    if (intent.kind === "review") {
-      const view = await this.runtime.snapshot();
-      const stop = reviewStop(view.theory, {
-        graph: view.graph,
-        projection: view.theory.project(view.graph, view.state),
-        observations: view.observations,
-        activities: [],
-        past: [],
-        now: view.now,
-        minutes: sessionLength(localSettings(view.profile)),
-      });
-      if (!stop?.nodes.length) throw new SessionEntryRefused("No review due");
-      return this.open({ mode: "lesson", entry: { kind: "review", nodes: stop.nodes } });
-    }
-    if (!("missionId" in intent)) throw new SessionEntryRefused("Expected a Mission entry");
-    const reading = (await this.missionReadings()).find(({ mission }) => mission.id === intent.missionId);
-    if (!reading || reading.run.retired?.outcome === "abandoned")
-      throw new SessionEntryRefused("Mission is not available");
-    const { mission, run, next } = reading;
+    const state = readMissionStates(await this.runtime.snapshot()).find(
+      ({ reading }) => reading.mission.id === intent.missionId,
+    );
+    if (!state || state.reading.run.retired?.outcome === "abandoned") throw new SessionEntryRefused("Mission is not available");
+    const { mission, run, next, path } = state.reading;
+    const entry = { kind: "mission", id: mission.id } as const;
     if (intent.kind === "continue" && run.active) return this.open({ mode: "empty", resume: run.active });
-    if (run.retired && intent.kind !== "continue")
-      throw new SessionEntryRefused("A finished Mission can only continue or resume a Session");
+    if (run.retired) throw new SessionEntryRefused("This Mission is finished");
     if (intent.kind === "skip-lesson" || intent.kind === "skip-to")
       return this.open({ mode: "lesson", skip: { ...intent, mission: mission.id } });
     if (intent.kind === "tell-tutor" && !intent.request.trim())
@@ -438,78 +549,44 @@ export class LearningHost<S> {
     if (intent.kind === "revise-lesson") {
       const view = await this.runtime.snapshot();
       const active = sessionStates(view.profile).find(({ id }) => id === run.active);
-      if (active?.entry?.kind !== "lesson") throw new SessionEntryRefused("There is no active Lesson to revise");
-      return this.open({ mode: "lesson", entry: active.entry });
+      if (active?.mode !== "lesson" || active.entry?.kind !== "mission" || !path || !lessonHere(path))
+        throw new SessionEntryRefused("There is no active Lesson to revise");
+      return this.open({ mode: "lesson", entry });
     }
     if (intent.kind === "tell-tutor" || intent.kind === "revise-route" || !mission.targets.length)
       return this.open({ mode: "charting", entry: { kind: "mission", id: mission.id } });
+    if (state.entry) return this.open({ mode: "charting", entry: state.entry });
     const stop = next[0];
-    if (stop?.kind === "review")
-      return this.open({ mode: "lesson", entry: { kind: "review", nodes: stop.nodes }, mission: mission.id });
-    if (run.retired) throw new SessionEntryRefused("No review is due for this finished Mission");
     if (!stop) throw new SessionEntryRefused("This Mission has no following stop; revise the route or finish it");
-    if (stop.checkpoint) return this.open({ mode: "charting", entry: { kind: "mission", id: mission.id } });
-    return this.open({ mode: "lesson", entry: await this.lessonEntry(mission.id, stop.number) });
+    return this.open({ mode: "lesson", entry });
   }
   async open(input: SessionOpening): Promise<HostSession> {
     const skipMission = input.skip?.mission;
     let skipped: readonly LessonReading[] = [];
+    let skipSection: MissionPathReading["sections"][number] | undefined;
     if (input.skip) {
       if (input.resume || input.entry) throw new Error("A skip cannot resume or supply an entry");
       const reading = (await this.missionReadings()).find(({ mission }) => mission.id === input.skip?.mission);
       if (!reading) throw new Error("Unknown Mission");
       if (reading.run.retired) throw new Error("A finished Mission can only continue or resume a Session");
-      const view = await this.runtime.snapshot();
-      const context = {
-        graph: view.graph,
-        projection: view.theory.project(view.graph, view.state),
-        observations: view.observations,
-        activities: [],
-      };
-      const future = view.theory.path?.({
-        ...context,
-        targets: reading.mission.targets.map(({ node }) => node),
-        past: reading.run.past,
-        now: view.now,
-        minutes: sessionLength(localSettings(view.profile)),
-      });
-      if (!future) throw new Error("Theory provides no Mission path");
-      const stops = readMissionPath(future, view.theory, context).sections.flatMap(({ lessons }) => lessons);
-      const frozen = reading.run.past.find((entry) => entry.kind === "session" && entry.session === reading.run.active);
-      const frozenStop = frozen?.kind === "session" ? frozen.stop : undefined;
-      const activeIndex = frozenStop
-        ? stops.findIndex(
-            (stop) =>
-              stop.kind === frozenStop.kind &&
-              stop.nodes.length === frozenStop.nodes?.length &&
-              stop.nodes.every((node) => frozenStop.nodes?.includes(node)),
-          )
-        : -1;
-      const now = activeIndex >= 0 ? activeIndex : stops.findIndex((stop) => !stop.cleared);
+      const path = reading.path;
+      if (!path) throw new Error("Theory provides no Mission path");
+      const stops = path.sections.flatMap(({ lessons }) => lessons);
+      const here = lessonHere(path)?.lesson;
+      const now = here ? stops.indexOf(here) : -1;
       const skip = input.skip;
       const index =
         skip.kind === "skip-lesson"
-          ? now + 1
-          : stops.findIndex(
-              (stop) =>
-                stop.kind === skip.stop.kind &&
-                stop.number === skip.stop.number &&
-                stop.checkpoint?.milestone === skip.stop.checkpoint?.milestone,
-            );
+          ? stops.findIndex((stop, position) => position > now && !stop.cleared)
+          : stops.findIndex((stop) => stop.kind === skip.stop.kind && stop.number === skip.stop.number);
       if (index < 0 || !stops[index])
         throw new Error("This Mission has no following stop; revise the route or finish it");
-      if (skip.kind === "skip-to") {
-        if (now < 0 || index <= now) throw new Error("Choose a stop after the current stop");
-        skipped = stops.slice(now, index);
-      }
+      if (now < 0 || index <= now || stops[index].cleared)
+        throw new Error("Choose an uncleared stop after the current Lesson");
+      skipped = stops.slice(now, index).filter((stop) => stop.numbered && !stop.cleared);
       const stop = stops[index];
-      const entry: ModeEntry =
-        stop.kind === "review"
-          ? { kind: "review", nodes: stop.nodes }
-          : stop.checkpoint
-            ? { kind: "mission", id: reading.mission.id }
-            : await this.lessonEntry(reading.mission.id, stop.number);
-      input = { mode: stop.checkpoint ? "charting" : "lesson", entry };
+      skipSection = path.sections.find(({ lessons }) => lessons.includes(stop));
+      input = { mode: "lesson", entry: { kind: "mission", id: reading.mission.id } };
     }
     const view = await this.runtime.snapshot();
     const known = sessionStates(view.profile);
@@ -523,19 +600,15 @@ export class LearningHost<S> {
             surface,
             mode: input.mode,
             about:
-              input.entry?.kind === "review"
-                ? input.entry.nodes
-                : input.entry?.kind === "lesson"
-                  ? input.entry.lesson.nodes
-                  : input.entry?.kind === "target"
-                    ? [input.entry.node]
-                    : [
-                        ...new Set(
-                          view.observations
-                            .filter((observation) => observation.surface === surface)
-                            .flatMap((observation) => observation.nodes ?? observation.about ?? []),
-                        ),
-                      ],
+              input.entry?.kind === "target"
+                ? [input.entry.node]
+                : [
+                    ...new Set(
+                      view.observations
+                        .filter((observation) => observation.surface === surface)
+                        .flatMap((observation) => observation.nodes ?? observation.about ?? []),
+                    ),
+                  ],
             closed: true,
             ...(input.entry === undefined ? {} : { entry: input.entry }),
           };
@@ -557,26 +630,23 @@ export class LearningHost<S> {
       resumed?.mission ??
       (entry?.kind === "mission"
         ? entry.id
-        : entry?.kind === "lesson"
-          ? entry.lesson.mission.id
-          : entry?.kind === "checkpoint"
-            ? entry.missionId
-            : (input.mission ?? skipMission ?? pending?.from.mission));
+        : entry?.kind === "checkpoint"
+          ? entry.missionId
+          : (input.mission ?? skipMission ?? pending?.from.mission));
     const mission = missionId ? missions(view.profile).find(({ id }) => id === missionId) : undefined;
     if (missionId && !mission) throw new Error("Unknown Mission");
+    // Resuming an open Lesson stays possible, so Continue never strands an active run.
+    if (mode === "lesson" && mission && !resumed && (entry?.kind === "mission" || skipSection))
+      this.requireRefinedSection(view, mission.id, skipSection);
     const about: readonly NodeId[] =
-      resumed?.about ??
+      (mode === "lesson" && entry?.kind === "mission" ? undefined : resumed?.about) ??
       (entry?.kind === "target"
         ? [entry.node]
-        : entry?.kind === "review"
-          ? entry.nodes
-          : entry?.kind === "lesson"
-            ? entry.lesson.nodes
-            : mission
-              ? selectGraph(view.graph, { cone: { targets: mission.targets.map(({ node }) => node) } }).nodes.map(
-                  ({ id }) => id,
-                )
-              : []);
+        : mission
+          ? selectGraph(view.graph, { cone: { targets: mission.targets.map(({ node }) => node) } }).nodes.map(
+              ({ id }) => id,
+            )
+          : []);
     for (const node of about)
       if (!view.graph.nodes.some(({ id }) => id === node)) throw new Error("Missing Node " + node);
     const id = resumed?.id ?? identity();
@@ -597,17 +667,12 @@ export class LearningHost<S> {
     const entries: ProfileLogEntry[] = [];
     if (missionId) {
       const before = missionRun(view.profile, missionId);
-      const stop = {
-        kind: entry?.kind ?? mode,
-        name: entry?.kind === "lesson" ? entry.lesson.name : mode,
-        nodes: about,
-      };
       const target =
         resumed && before.past.some((entry) => entry.kind === "session" && entry.session === id)
           ? { kind: "resume" as const, session: id }
           : pending?.to.then === "aside"
             ? { kind: "aside" as const, session: id }
-            : { kind: "new" as const, session: id, stop };
+            : { kind: "attach" as const, session: id };
       // A fresh front end adopting an open aside keeps it beside its parent.
       const result =
         resumed?.parent === before.active && !resumed.closed
@@ -616,11 +681,11 @@ export class LearningHost<S> {
       entries.push(...runEntries(before, result.run, view.now));
       for (const ref of result.close) {
         const outgoing = known.find(({ id }) => id === ref);
-        if (outgoing) entries.push(...(await this.closing(outgoing)));
+        if (outgoing) entries.push(...this.markClosing(outgoing));
       }
     }
     if (pending?.to.then === "next" && (!missionId || pending.from.mission !== missionId))
-      entries.push(...(await this.closingRun(pending.from, view.profile)));
+      entries.push(...this.endingRun(pending.from, view.profile));
     const event = await this.runtime.event(
       { kind: "surface.open", surface: session.surface, format: "local", about },
       session,
@@ -661,35 +726,41 @@ export class LearningHost<S> {
     if (pending) this.pendingSwitch = undefined;
     return session;
   }
+  private requireRefinedSection(
+    view: LearningView<S>,
+    missionId: string,
+    destination?: MissionPathReading["sections"][number],
+  ): void {
+    if (view.theory.id !== DEFAULT_THEORY_ID) return;
+    const path = readMissions(view).find(({ mission }) => mission.id === missionId)?.path;
+    const here = path && lessonHere(path)?.section;
+    if ([here, destination].some((section) => section && sectionCoarseNodes(view.graph, section).length > 0))
+      throw new Error("Complete the check-in before starting the next Lesson");
+  }
   async switchMode(session: LocalSession, to: ModeSwitch): Promise<void> {
     const view = await this.runtime.snapshot();
     const selected = this.mode(view.theory, session.mode, session.entry);
     if (!selected?.switches.some((allowed: ModeSwitchDefault) => allowed.mode === to.mode && allowed.then === to.then))
       throw new Error("This mode does not allow that switch");
     this.mode(view.theory, to.mode, to.entry);
+    if (to.mode === "lesson" && to.entry?.kind === "mission") this.requireRefinedSection(view, to.entry.id);
     if (to.then === "here") {
       const missionId =
-        to.entry?.kind === "lesson"
-          ? to.entry.lesson.mission.id
-          : to.entry?.kind === "mission"
-            ? to.entry.id
-            : to.entry?.kind === "checkpoint"
-              ? to.entry.missionId
-              : session.mission;
+        to.entry?.kind === "mission"
+          ? to.entry.id
+          : to.entry?.kind === "checkpoint"
+            ? to.entry.missionId
+            : session.mission;
       const mission = missions(view.profile).find(({ id }) => id === missionId);
       if (missionId && !mission) throw new Error("Unknown Mission");
       const about =
-        to.entry?.kind === "review"
-          ? to.entry.nodes
-          : to.entry?.kind === "lesson"
-            ? to.entry.lesson.nodes
-            : to.entry?.kind === "target"
-              ? [to.entry.node]
-              : mission
-                ? selectGraph(view.graph, { cone: { targets: mission.targets.map(({ node }) => node) } }).nodes.map(
-                    ({ id }) => id,
-                  )
-                : session.about;
+        to.entry?.kind === "target"
+          ? [to.entry.node]
+          : mission
+            ? selectGraph(view.graph, { cone: { targets: mission.targets.map(({ node }) => node) } }).nodes.map(
+                ({ id }) => id,
+              )
+            : session.about;
       for (const node of about)
         if (!view.graph.nodes.some(({ id }) => id === node)) throw new Error("Missing Node " + node);
       const updated: LocalSession = {
@@ -712,23 +783,23 @@ export class LearningHost<S> {
         entries.push(...runEntries(before, result.run, view.now));
         for (const id of result.close) {
           const outgoing = sessionStates(view.profile).find((item) => item.id === id);
-          if (outgoing) entries.push(...(await this.closing(outgoing)));
+          if (outgoing) entries.push(...this.markClosing(outgoing));
         }
       }
       entries.push(platform({ kind: "local.session", session: updated }, session.surface));
       await this.runtime.profile.appendLog(entries);
     } else this.pendingSwitch = { from: session, to };
   }
-  async context(session: LocalSession) {
-    const view = await this.runtime.snapshot();
-    const ctx = await this.runtime.context(session);
-    const readings = await this.missionReadings();
+  async context(session: LocalSession, view?: LearningView<S>) {
+    view ??= await this.runtime.snapshot();
+    const ctx = await this.runtime.context(session, view);
+    const readings = readMissions(view);
+    const here = session.mode === "lesson" ? lessonAtEntry(session, ctx.graph, readings) : undefined;
     let lesson: LessonProgress | undefined;
-    if (session.entry?.kind === "lesson") {
-      const snapshot = session.entry.lesson;
+    if (here) {
       const projection = view.theory.project(ctx.graph, ctx.state);
-      const progress = view.theory.progress(ctx.graph, projection, snapshot.nodes);
-      const nodes = snapshot.nodes.map((id) => ({
+      const progress = view.theory.progress(ctx.graph, projection, here.nodes);
+      const nodes = here.nodes.map((id) => ({
         id,
         label: stringProperty(ctx.graph, id, "display:label", id),
         criterion: stringProperty(ctx.graph, id, "pedagogy:criterion", ""),
@@ -743,12 +814,12 @@ export class LearningHost<S> {
           observations: view.observations,
           activities: [],
         },
-        [{ kind: "lesson", nodes: snapshot.nodes, numbered: true }],
+        [{ kind: "lesson", nodes: here.nodes, numbered: true }],
       );
       lesson = {
-        lesson: snapshot,
+        here,
         nodes,
-        edges: ctx.graph.edges.filter(({ from, to }) => snapshot.nodes.includes(from) && snapshot.nodes.includes(to)),
+        edges: ctx.graph.edges.filter(({ from, to }) => here.nodes.includes(from) && here.nodes.includes(to)),
         alsoShown: [],
         doneCount: nodes.filter(({ status }) => status === "done").length,
         complete: nodes.every(({ status }) => status === "done"),
@@ -758,10 +829,11 @@ export class LearningHost<S> {
     }
     return {
       ...ctx,
-      ...(lesson ? { lesson } : {}),
+      ...(lesson ? { lesson, about: lesson.here.nodes } : {}),
       missions: readings.map(({ mission, run, next }) => ({
         id: mission.id,
         statement: mission.statement,
+        ...(mission.plan === undefined ? {} : { plan: mission.plan }),
         change:
           view.profile.log.filter(isMissionRevision).findLast((entry) => entry.mission.id === mission.id)?.id ??
           mission.id,
@@ -776,13 +848,23 @@ export class LearningHost<S> {
   }
   async turn(input: HostSession, learnerMessage?: string): Promise<HostChatSetup> {
     const session = await this.current(input);
-    if (session.closed) throw new Error("Session is closed; resume it first");
+    if (session.closed || session.closing) throw new Error("Session is ended; resume it first");
     let view = await this.runtime.snapshot();
-    let ctx = await this.context(session);
+    let ctx = await this.context(session, view);
     if (learnerMessage !== undefined && view.theory.chat?.reply) {
       await this.runtime.execute(view.theory.chat.reply(ctx, learnerMessage), session);
       view = await this.runtime.snapshot();
-      ctx = await this.context(session);
+      ctx = await this.context(session, view);
+    }
+    if (learnerMessage === undefined && transcript(view.profile, session.surface).turns.length === 0) {
+      const latest = sessionStates(view.profile)
+        .flatMap(({ surface }) => transcript(view.profile, surface).turns)
+        .filter(({ speaker, text }) => speaker.kind === "learner" && text.trim() !== "")
+        .sort((a, b) => b.at.localeCompare(a.at))[0];
+      ctx = {
+        ...ctx,
+        opening: { latestLearnerMessage: latest ? Array.from(latest.text).slice(0, 400).join("") : undefined },
+      };
     }
     const selected = this.mode(view.theory, session.mode, session.entry);
     const program = selected ? selected.setup(ctx) : view.theory.chat?.turn(ctx);
@@ -798,7 +880,7 @@ export class LearningHost<S> {
       run: (args: unknown) =>
         this.serial(async () => {
           const current = await this.current(session);
-          if (current.closed || current.mode !== session.mode)
+          if (current.closed || current.closing || current.mode !== session.mode)
             throw new Error("Tool belongs to an inactive Session mode");
           const result = await this.runtime.prepare(tool.run(args, await this.context(current)), current);
           const feature = await this.runtime.event(
@@ -813,7 +895,7 @@ export class LearningHost<S> {
     return {
       ...setup,
       prompt:
-        setup.prompt +
+        `${setup.prompt.trimEnd()}\n- **${mechanics.name}**: ${mechanics.description}` +
         (typeof settings.preferences === "string" ? "\n\nLearner preferences:\n" + settings.preferences : ""),
       capabilities,
       context: [
@@ -824,13 +906,26 @@ export class LearningHost<S> {
             capabilities,
             switches: selected?.switches ?? [],
             entries: Object.fromEntries(
-              Object.entries(view.theory.modes ?? {}).map(([name, mode]) => [name, mode.entry]),
+              Object.entries(view.theory.modes ?? {}).map(([name, { entry }]) => [
+                name,
+                { ...entry, kinds: ENTRY_KINDS.filter((kind) => entry.kinds.includes(kind)) },
+              ]),
             ),
           }),
       ]
         .filter(Boolean)
         .join("\n\n"),
-      tools: [...tools, ...hostTools(this, session, capabilities, setup.skills, selected?.metadataKeys ?? [])],
+      tools: [
+        ...tools,
+        ...hostTools(
+          this,
+          session,
+          capabilities,
+          setup.skills,
+          selected?.metadataKeys ?? [],
+          selected?.graphDraftBatch,
+        ),
+      ],
       skills: [...setup.skills, mechanics],
     };
   }
@@ -865,6 +960,10 @@ export class LearningHost<S> {
     }
     if (typeof localSettings(view.profile).timezone !== "string")
       await this.runtime.profile.appendLog([platform({ kind: "local.config", timezone: this.runtime.timezone })]);
+    // Only persisted closing tokens record an interrupted close. An unmarked Session
+    // may still be live in another host, including Charting without a Mission run.
+    // Recovery must not delay startup of a thread receiving a Session handoff.
+    void this.closePending().catch(this.onCloseError);
   }
 }
 export async function openHost<S>(options: OpenHostOptions<S>): Promise<Host> {
@@ -873,17 +972,31 @@ export async function openHost<S>(options: OpenHostOptions<S>): Promise<Host> {
   const timezone = checkedTimezone(
     typeof config.timezone === "string" ? config.timezone : Intl.DateTimeFormat().resolvedOptions().timeZone,
   );
-  const learning = new LearningHost(new Runtime(profile, options.theories, options.model, timezone), options.confirm);
+  const learning = new LearningHost(
+    new Runtime(profile, options.theories, options.model, timezone),
+    options.confirm,
+    options.onCloseError ?? ((error) => console.error("Session close failed:", error)),
+  );
   await learning.start();
-  const hub = connectHub(profile, options.theories, options.confirm, options.hub);
+  const hub = connectHub(
+    profile,
+    options.theories,
+    options.confirm,
+    (mission) => learning.reviseMission(mission, true),
+    options.hub,
+  );
   return {
     profile,
     sessions: {
       open: (input) => learning.serial(() => learning.open(input)),
       begin: (intent) => learning.serial(() => learning.begin(intent)),
       turn: (session, input) => learning.serial(() => learning.turn(session, input.learnerMessage)),
-      settle: (session) => learning.serial(() => learning.settle(session)),
-      close: (session) => learning.serial(() => learning.close(session)),
+      end: (session) => learning.serial(() => learning.end(session)),
+      closePending: () => learning.closePending(),
+      close: async (session) => {
+        await learning.serial(() => learning.end(session));
+        await learning.closePending();
+      },
     },
     missions: {
       list: () => learning.missionReadings(),
@@ -897,6 +1010,7 @@ export async function openHost<S>(options: OpenHostOptions<S>): Promise<Host> {
       pull: (address) => learning.serial(() => hub.pull(address)),
       signIn: () => learning.serial(() => hub.signIn()),
       publish: (input) => learning.serial(() => hub.publish(input)),
+      share: (input) => learning.serial(() => hub.share(input)),
       exportTo: (destination) => learning.serial(() => hub.exportTo(destination)),
       importFrom: (source) =>
         learning.serial(async () => {

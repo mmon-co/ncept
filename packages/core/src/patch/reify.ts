@@ -1,21 +1,55 @@
+import { namespaceCapture, relocateOperations, type PatchInstanceId, type PatchCopy } from "./copy.js";
 import { canonicalJson } from "../digest.js";
 import { PatchCompileError } from "./errors.js";
-import { discoveryTags, sameMetadataSubjects } from "./metadata.js";
+import {
+  readSparseManifest,
+  resolveSparsePatch,
+  resolveSparsePatchView,
+  sparseReader,
+  type SparsePatchInput,
+} from "./sparse.js";
+import { resolvePatchBundle } from "./resolve.js";
+import { takeBase } from "./select.js";
+import { discoveryTags } from "./metadata.js";
 import { isGuidanceEntries, GUIDANCE_PROPERTIES } from "./guidance.js";
 import { CAPABILITY_PROPERTIES } from "./capabilities.js";
-import { contributionKey, exactPatchRefKey, maskedPropertyKey, materialKey, sameExactPatchRef } from "./model.js";
+import {
+  NO_NODE_ALIASES,
+  NO_NOTEBOOK_ALIASES,
+  publisherQualifiers,
+  relativeNodeId,
+  storedIdLookup,
+  notebookAliasScope,
+  type NotebookAliasInput,
+  type NodeNamespace,
+  type NotebookAliases,
+} from "./node-aliases.js";
+import {
+  provenanceOf,
+  contributionKey,
+  exactPatchRefKey,
+  maskedPropertyKey,
+  materialKey,
+  sameExactPatchRef,
+} from "./model.js";
 import type {
+  ResolvedGraph,
+  BaseTake,
   ClosedPatchBundle,
   ContributionProvenance,
+  EdgeId,
+  EntityMapping,
   ExactContributionMask,
   ExactPatchRef,
   MetadataSet,
   MetadataSetId,
+  NodeId,
   PatchContent,
   PatchRevision,
   ReificationTarget,
   SelectedGraph,
   SemanticOperation,
+  TaggedSet,
 } from "./model.js";
 
 /**
@@ -25,16 +59,19 @@ import type {
  * that base's content — so the request fails rather than quietly flattening everything.
  */
 export interface RetainedBases {
-  /** The closed bundle the View was resolved from; retention needs each revision's own delta. */
+  /** The closed bundle the View was resolved from. */
   readonly bundle: ClosedPatchBundle;
   readonly bases: readonly ExactPatchRef[];
 }
 
+type RevisionHeader = Pick<PatchRevision, "ref" | "metadata">;
 interface Inheritance {
-  readonly bases: readonly ExactPatchRef[];
-  readonly closure: ReadonlyMap<string, PatchRevision>;
+  readonly bases: readonly ResolvedGraph[];
+  readonly exposed: ReadonlySet<string>;
+  readonly closure: ReadonlyMap<string, RevisionHeader>;
   readonly masks: readonly ExactContributionMask[];
-  readonly definedTags: ReadonlySet<string>;
+  readonly definedTags: ReadonlyMap<string, readonly TaggedSet[]>;
+  readonly generatedTags: ReadonlySet<string>;
 }
 
 function requireRevision(bundle: ClosedPatchBundle, ref: ExactPatchRef): PatchRevision {
@@ -62,99 +99,195 @@ function contributed(chain: readonly ContributionProvenance[] | undefined, sourc
   return chain?.some((entry) => entry.operationIndex === index && sameExactPatchRef(entry.patch, source)) === true;
 }
 
-/**
- * What the retained bases keep contributing, and the masks the capture owes them. A retained
- * contribution the View does not carry — suppressed by the captured revision, or left out by
- * the selection — must be masked here, or it would reappear under the new content.
- */
-function inheritance(view: SelectedGraph, retained: RetainedBases): Inheritance {
-  const terminal = requireRevision(retained.bundle, retained.bundle.terminal);
+function retainedRefs(
+  view: SelectedGraph,
+  terminal: Pick<PatchRevision, "ref" | "bases">,
+  named: readonly ExactPatchRef[],
+) {
   if (!sameExactPatchRef(view.terminal, terminal.ref))
     throw new PatchCompileError("invalid-bundle", "the retained bases come from a different source revision");
-  for (const base of retained.bases)
+  for (const base of named)
     if (!terminal.bases.some((direct) => sameExactPatchRef(direct, base)))
       throw new PatchCompileError(
         "unsupported-bases",
         `${base.identity}@${base.digest} is not a direct base of ${terminal.ref.identity}; only a direct base can be retained or flattened`,
       );
-  const bases = terminal.bases.filter((base) => retained.bases.some((named) => sameExactPatchRef(named, base)));
+  return terminal.bases.filter((base) => named.some((ref) => sameExactPatchRef(ref, base)));
+}
+function inheritance(view: SelectedGraph, retained: RetainedBases): Inheritance {
+  const bases = retainedRefs(view, requireRevision(retained.bundle, retained.bundle.terminal), retained.bases);
   const closure = closureOf(retained.bundle, bases);
 
-  const suppressed = new Set<string>();
-  const suppressedProperties = new Set<string>();
-  for (const revision of closure.values())
-    for (const operation of revision.delta.operations)
-      if (operation.kind === "mask-contribution") {
-        const { source, operationIndex, property } = operation.mask;
-        if (property === undefined) suppressed.add(contributionKey(source, operationIndex));
-        else suppressedProperties.add(maskedPropertyKey(source, operationIndex, property));
-      }
-
-  const selectedSets = new Map<MetadataSetId, MetadataSet>(view.metadataSets.map((set) => [set.id, set]));
-  const masks: ExactContributionMask[] = [];
-  const definedTags = new Set<string>();
+  const graphs = bases.map((ref) =>
+    resolvePatchBundle({
+      terminal: requireRevision(retained.bundle, ref).ref,
+      revisions: [...closureOf(retained.bundle, [ref]).values()],
+    }),
+  );
+  return fromGraphs(view, graphs, closure);
+}
+/**
+ * Masks preserve suppressed contributions on kept entities. Base takes carry the View's
+ * selection, so omitted entities remain available through other adoptions.
+ */
+function fromGraphs(
+  view: SelectedGraph,
+  graphs: ResolvedGraph[],
+  closure: ReadonlyMap<string, RevisionHeader>,
+  aliases = NO_NOTEBOOK_ALIASES,
+): Inheritance {
+  const node = storedIdLookup(aliases.nodes),
+    edge = storedIdLookup(aliases.edges),
+    metadata = storedIdLookup(aliases.metadataSets);
+  // Only compare real contributions to kept entities: the sparse planning graph may
+  // contain anonymous MetadataSets whose sole purpose is to distinguish possible takes.
+  const exposed = new Set<string>();
+  const suppressed = new Map<string, ExactContributionMask>();
+  const compare = (
+    entity: ExactContributionMask["entity"],
+    base: readonly ContributionProvenance[] | undefined,
+    kept: readonly ContributionProvenance[] | undefined,
+    property?: string,
+  ) => {
+    for (const { patch: source, operationIndex } of base ?? []) {
+      const key = contributionKey(source, operationIndex);
+      exposed.add(key);
+      if (contributed(kept, source, operationIndex)) continue;
+      if (property === undefined) suppressed.set(key, { source, operationIndex, entity });
+      else if (!suppressed.has(key))
+        suppressed.set(maskedPropertyKey(source, operationIndex, property), {
+          source,
+          operationIndex,
+          entity,
+          property,
+        });
+    }
+  };
+  for (const { provenance: base } of graphs) {
+    const kept = view.provenance;
+    for (const { id } of view.nodes) {
+      const absolute = node(id);
+      compare({ kind: "node", id: absolute }, provenanceOf(base.nodes, absolute), provenanceOf(kept.nodes, id));
+    }
+    for (const { id } of view.edges) {
+      const absolute = edge(id);
+      compare({ kind: "edge", id: absolute }, provenanceOf(base.edges, absolute), provenanceOf(kept.edges, id));
+    }
+    for (const { id, playground } of view.materials) {
+      const entity = { kind: "material", id, playground } as const,
+        key = materialKey(entity);
+      compare(entity, provenanceOf(base.materials, key), provenanceOf(kept.materials, key));
+    }
+    for (const { id } of view.metadataSets) {
+      const absolute = metadata(id);
+      const entity = { kind: "metadata-set", id: absolute } as const;
+      compare(entity, provenanceOf(base.metadataSets, absolute), provenanceOf(kept.metadataSets, id));
+      for (const [property, chain] of Object.entries(provenanceOf(base.metadataProperties, absolute) ?? {}))
+        compare(entity, chain, provenanceOf(kept.metadataProperties, id)?.[property], property);
+    }
+  }
+  const order = new Map([...closure.keys()].map((key, index) => [key, index]));
+  const masks = [...suppressed.values()].sort(
+    (a, b) =>
+      (order.get(exactPatchRefKey(a.source)) ?? 0) - (order.get(exactPatchRefKey(b.source)) ?? 0) ||
+      a.operationIndex - b.operationIndex ||
+      (a.property === b.property ? 0 : (a.property ?? "") < (b.property ?? "") ? -1 : 1),
+  );
+  const definedTags = new Map<string, TaggedSet[]>();
+  for (const graph of graphs)
+    for (const tag of graph.tags) {
+      const contributions = definedTags.get(tag.name) ?? [];
+      contributions.push({
+        ...tag,
+        nodes: tag.nodes.map((id) => relativeNodeId(aliases.nodes, id)),
+        edges: tag.edges.map((id) => relativeNodeId(aliases.edges, id)),
+        metadataSets: tag.metadataSets.map((id) => relativeNodeId(aliases.metadataSets, id)),
+      });
+      definedTags.set(tag.name, contributions);
+    }
+  const generatedTags = new Set<string>();
   for (const revision of closure.values()) {
     const source = revision.ref;
     for (const label of discoveryTags(revision.metadata.properties))
-      definedTags.add(`patch:${source.identity}:${label}`);
-    revision.delta.operations.forEach((operation, operationIndex) => {
-      if (operation.kind === "define-tag") {
-        definedTags.add(operation.tag.name);
-        return;
-      }
-      if (operation.kind === "mask-contribution") return;
-      if (suppressed.has(contributionKey(source, operationIndex))) return;
-      if (operation.kind === "add-node") {
-        if (!contributed(view.provenance.nodes[operation.node.id], source, operationIndex))
-          masks.push({ source, operationIndex, entity: { kind: "node", id: operation.node.id } });
-        return;
-      }
-      if (operation.kind === "add-edge") {
-        if (!contributed(view.provenance.edges[operation.edge.id], source, operationIndex))
-          masks.push({ source, operationIndex, entity: { kind: "edge", id: operation.edge.id } });
-        return;
-      }
-      if (
-        operation.kind === "add-material" ||
-        operation.kind === "edit-material" ||
-        operation.kind === "remove-material"
-      ) {
-        const material = operation.kind === "remove-material" ? operation : operation.material;
-        const selected = view.materials.find((candidate) => materialKey(candidate) === materialKey(material));
-        if (
-          selected === undefined ||
-          (operation.kind !== "remove-material" && canonicalJson(selected) !== canonicalJson(operation.material)) ||
-          !contributed(view.provenance.materials[materialKey(material)], source, operationIndex)
-        )
-          masks.push({
-            source,
-            operationIndex,
-            entity: { kind: "material", playground: material.playground, id: material.id },
-          });
-        return;
-      }
-      const set = operation.metadataSet;
-      const entity = { kind: "metadata-set", id: set.id } as const;
-      const selected = selectedSets.get(set.id);
-      // Subjects are part of the set's identity, so a selection that narrowed them cannot be
-      // expressed as property masks: the whole contribution goes and the capture authors it.
-      if (
-        selected === undefined ||
-        !contributed(view.provenance.metadataSets[set.id], source, operationIndex) ||
-        !sameMetadataSubjects(selected, set)
-      ) {
-        masks.push({ source, operationIndex, entity });
-        return;
-      }
-      for (const property of Object.keys(set.properties))
-        if (
-          !suppressedProperties.has(maskedPropertyKey(source, operationIndex, property)) &&
-          !contributed(view.provenance.metadataProperties[set.id]?.[property], source, operationIndex)
-        )
-          masks.push({ source, operationIndex, entity, property });
-    });
+      generatedTags.add(`patch:${source.identity}:${label}`);
   }
-  return { bases, closure, masks, definedTags };
+  return { bases: graphs, exposed, closure, masks, definedTags, generatedTags };
+}
+
+/** Retain the least restrictive base entry reproducing each component of the View. */
+function captureBase(
+  base: ResolvedGraph,
+  view: SelectedGraph,
+  ops: readonly SemanticOperation[],
+  aliases: NotebookAliases,
+): PatchContent["bases"][number] {
+  const node = storedIdLookup(aliases.nodes),
+    edge = storedIdLookup(aliases.edges),
+    metadata = storedIdLookup(aliases.metadataSets);
+  if (aliases.nodes.size || aliases.edges.size || aliases.metadataSets.size)
+    ops = relocateOperations({ operations: ops }, node, { edge, metadata });
+  const bare = base.terminal;
+  const ids = <K extends string>(values: readonly { id: K }[]) => values.map((v) => v.id);
+  const common = <T extends { id: string }>(a: readonly T[], b: readonly T[]) => {
+    const keys = new Set(ids(b));
+    return a.filter((x) => keys.has(x.id));
+  };
+  const nodes = ids(
+      common(
+        base.nodes,
+        view.nodes.map(({ id }) => ({ id: node(id) })),
+      ),
+    ),
+    edges = ids(
+      common(
+        base.edges,
+        view.edges.map(({ id }) => ({ id: edge(id) })),
+      ),
+    );
+  const viewSets = new Map(
+    view.metadataSets.map((s) => [
+      metadata(s.id),
+      new Set(
+        s.subjects.map((v) =>
+          canonicalJson(
+            v.kind === "node" ? { ...v, id: node(v.id) } : v.kind === "edge" ? { ...v, id: edge(v.id) } : v,
+          ),
+        ),
+      ),
+    ]),
+  );
+  const sets = base.metadataSets
+    .filter((s) => viewSets.has(s.id))
+    .map((s) => ({
+      ...s,
+      subjects: s.subjects.filter((v) => viewSets.get(s.id)?.has(canonicalJson(v))),
+    }));
+  const visible = new Set(view.materials.map(materialKey));
+  const materials = base.materials.filter((m) => visible.has(materialKey(m)));
+  const equal = (a: unknown, b: unknown) => canonicalJson(a) === canonicalJson(b);
+  const subjects = (ss: typeof base.metadataSets) => ss.map((s) => [s.id, s.subjects]);
+  const matches = (g: SelectedGraph) =>
+    equal(ids(g.nodes), nodes) &&
+    equal(ids(g.edges), edges) &&
+    equal(subjects(g.metadataSets), subjects(sets)) &&
+    equal(g.materials.map(materialKey), materials.map(materialKey));
+  if (matches(base)) return bare;
+  const auto = takeBase(base, "needed", ops);
+  if (matches(auto)) return { ...bare, take: "needed" };
+  const needed = { kind: "needed", include: { cone: { targets: nodes } } } as const;
+  if (matches(takeBase(base, needed, ops))) return { ...bare, take: needed };
+  let only: Extract<BaseTake, { kind: "only" }> = { kind: "only", nodes };
+  const induced = () => takeBase(base, only, ops);
+  if (!equal(ids(induced().edges), edges)) only = { ...only, edges };
+  const tagSubjects = (ss: typeof base.metadataSets) =>
+    [...new Set(ss.flatMap((s) => s.subjects.flatMap((v) => (v.kind === "tag" ? [v.name] : []))))].sort();
+  const wanted = new Set(ids(sets));
+  if (!equal(tagSubjects(induced().metadataSets.filter((s) => wanted.has(s.id))), tagSubjects(sets)))
+    only = { ...only, tagSubjects: tagSubjects(sets) };
+  if (!equal(ids(induced().metadataSets), ids(sets))) only = { ...only, metadataSets: ids(sets) };
+  if (!equal(induced().materials.map(materialKey), materials.map(materialKey)))
+    only = { ...only, materials: materials.map(({ playground, id }) => ({ playground, id })) };
+  return { ...bare, take: only };
 }
 
 /**
@@ -162,10 +295,106 @@ function inheritance(view: SelectedGraph, retained: RetainedBases): Inheritance 
  * capture authors that contribution itself; retained direct bases keep contributing, and the
  * capture only authors what they do not already supply.
  */
-export function reifyView(view: SelectedGraph, target: ReificationTarget, retained?: RetainedBases): PatchContent {
-  const inherited: Inheritance = retained
-    ? inheritance(view, retained)
-    : { bases: [], closure: new Map(), masks: [], definedTags: new Set() };
+export function reifyView(
+  view: SelectedGraph,
+  target: ReificationTarget,
+  destination?: RetainedBases | PatchInstanceId,
+): PatchContent {
+  const inherited: Inheritance =
+    destination && typeof destination !== "string"
+      ? inheritance(view, destination)
+      : {
+          bases: [],
+          exposed: new Set(),
+          closure: new Map(),
+          masks: [],
+          definedTags: new Map(),
+          generatedTags: new Set(),
+        };
+  return capture(view, target, inherited, typeof destination === "string" ? destination : undefined);
+}
+
+/** Capture against an authorized store: the new take can demand contributions the source take omitted. */
+export async function reifySparseView(
+  view: SelectedGraph,
+  target: ReificationTarget,
+  retained: {
+    bundle: SparsePatchInput;
+    bases: readonly ExactPatchRef[];
+    take?: BaseTake;
+    aliases?: NotebookAliasInput;
+    preserveNodeIds?: true;
+  },
+): Promise<PatchContent> {
+  const input = sparseReader(retained.bundle);
+  const { store } = input;
+  const { preserveNodeIds } = retained;
+  const aliases = notebookAliasScope(retained.aliases);
+  const terminal = await readSparseManifest(store, input.terminal);
+  const bases = retainedRefs(view, { ref: input.terminal, bases: terminal.bases }, retained.bases);
+  const closure = new Map<string, RevisionHeader>();
+  const graphs: ResolvedGraph[] = [];
+  // An exported sparse reading only proves its selection; don't demand a wider reading
+  // just to choose a take when the caller already knows the take to use.
+  if (retained.take !== undefined) {
+    const taken = bases.map(({ identity, digest }) => ({ identity, digest, take: retained.take }));
+    for (const ref of taken) {
+      const { graph } = await resolveSparsePatch(ref, store, { roots: [ref] });
+      graphs.push(graph);
+      for (const member of graph.patchOrder)
+        closure.set(
+          exactPatchRefKey(member),
+          await readSparseManifest(store, member).then(({ metadata }) => ({
+            ref: member,
+            metadata,
+          })),
+        );
+    }
+    return capture(
+      view,
+      target,
+      fromGraphs(view, graphs, closure, aliases),
+      undefined,
+      taken,
+      aliases,
+      preserveNodeIds,
+    );
+  }
+  const stored = storedIdLookup(aliases.metadataSets);
+  const metadataSets = new Set(view.metadataSets.map((set) => stored(set.id)));
+  for (const { identity, digest } of bases) {
+    const resolved = await resolveSparsePatchView({ identity, digest }, store, {}, undefined, {
+      metadataSets,
+      revision(ref, metadata) {
+        closure.set(exactPatchRefKey(ref), { ref, metadata });
+      },
+    });
+    graphs.push(resolved.graph);
+  }
+  return capture(
+    view,
+    target,
+    fromGraphs(view, graphs, closure, aliases),
+    undefined,
+    undefined,
+    aliases,
+    preserveNodeIds,
+  );
+}
+
+function capture(
+  view: SelectedGraph,
+  target: ReificationTarget,
+  inherited: Inheritance,
+  destination?: PatchInstanceId,
+  bases?: PatchContent["bases"],
+  aliases = NO_NOTEBOOK_ALIASES,
+  preserveNodeIds?: true,
+): PatchContent {
+  // Scratch Notebooks keep their short declarations so the same aliases apply.
+  const relativeNodes = new Set(preserveNodeIds ? aliases.nodes.values() : []);
+  const relativeEdges = new Set(preserveNodeIds ? aliases.edges.values() : []);
+  const relativeSets = new Set(preserveNodeIds ? aliases.metadataSets.values() : []);
   const masked = new Set(
     inherited.masks
       .filter((mask) => mask.property === undefined)
@@ -177,13 +406,13 @@ export function reifyView(view: SelectedGraph, target: ReificationTarget, retain
     ),
   );
   const supplied = (entry: ContributionProvenance) =>
-    inherited.closure.has(exactPatchRefKey(entry.patch)) &&
+    inherited.exposed.has(contributionKey(entry.patch, entry.operationIndex)) &&
     !masked.has(contributionKey(entry.patch, entry.operationIndex));
   /** A retained base already carries this entity, so the capture must not author it again. */
   const inheritsEntity = (chain: readonly ContributionProvenance[] | undefined) => chain?.some(supplied) === true;
   /** Authored operations resolve last, so only the effective contribution decides a property. */
   const inheritsProperty = (set: MetadataSetId, property: string) => {
-    const last = view.provenance.metadataProperties[set]?.[property]?.at(-1);
+    const last = provenanceOf(view.provenance.metadataProperties, set)?.[property]?.at(-1);
     return (
       last !== undefined &&
       supplied(last) &&
@@ -195,7 +424,7 @@ export function reifyView(view: SelectedGraph, target: ReificationTarget, retain
   const patchOrder = new Map(view.patchOrder.map((ref, index) => [exactPatchRefKey(ref), index]));
   const metadataContributions = view.metadataSets
     .flatMap((metadataSet) => {
-      const inheritedEntity = inheritsEntity(view.provenance.metadataSets[metadataSet.id]);
+      const inheritedEntity = inheritsEntity(provenanceOf(view.provenance.metadataSets, metadataSet.id));
       const groups = new Map<string, { source: ContributionProvenance; metadataSet: MetadataSet }>();
       for (const [key, value] of Object.entries(metadataSet.properties)) {
         // Reauthor ordered pedagogy even from retained bases: flattened sources can precede them,
@@ -206,7 +435,7 @@ export function reifyView(view: SelectedGraph, target: ReificationTarget, retain
           inheritsProperty(metadataSet.id, key)
         )
           continue;
-        const source = view.provenance.metadataProperties[metadataSet.id]?.[key]?.at(-1);
+        const source = provenanceOf(view.provenance.metadataProperties, metadataSet.id)?.[key]?.at(-1);
         if (source === undefined)
           throw new PatchCompileError("invalid-bundle", `missing provenance for '${key}' on '${metadataSet.id}'`);
         const groupKey = contributionKey(source.patch, source.operationIndex);
@@ -216,11 +445,14 @@ export function reifyView(view: SelectedGraph, target: ReificationTarget, retain
           metadataSet: { ...metadataSet, properties: { ...prior?.metadataSet.properties, [key]: value } },
         });
       }
-      if (!inheritedEntity && groups.size === 0) {
-        const source = view.provenance.metadataSets[metadataSet.id]?.at(-1);
+      if ((!inheritedEntity || relativeSets.has(metadataSet.id)) && groups.size === 0) {
+        const source = provenanceOf(view.provenance.metadataSets, metadataSet.id)?.at(-1);
         if (source === undefined)
           throw new PatchCompileError("invalid-bundle", `missing provenance for '${metadataSet.id}'`);
-        groups.set(contributionKey(source.patch, source.operationIndex), { source, metadataSet });
+        groups.set(contributionKey(source.patch, source.operationIndex), {
+          source,
+          metadataSet: inheritedEntity ? { ...metadataSet, properties: {} } : metadataSet,
+        });
       }
       return [...groups.values()];
     })
@@ -257,13 +489,13 @@ export function reifyView(view: SelectedGraph, target: ReificationTarget, retain
   const operations: SemanticOperation[] = [
     ...inherited.masks.map((mask) => ({ kind: "mask-contribution" as const, mask })),
     ...view.nodes
-      .filter((node) => !inheritsEntity(view.provenance.nodes[node.id]))
+      .filter((node) => relativeNodes.has(node.id) || !inheritsEntity(provenanceOf(view.provenance.nodes, node.id)))
       .map((node) => ({ kind: "add-node" as const, node })),
     ...view.edges
-      .filter((edge) => !inheritsEntity(view.provenance.edges[edge.id]))
+      .filter((edge) => relativeEdges.has(edge.id) || !inheritsEntity(provenanceOf(view.provenance.edges, edge.id)))
       .map((edge) => ({ kind: "add-edge" as const, edge })),
     ...view.materials.flatMap((material) => {
-      const chain = view.provenance.materials[materialKey(material)];
+      const chain = provenanceOf(view.provenance.materials, materialKey(material));
       const last = chain?.at(-1);
       if (last !== undefined && supplied(last)) return [];
       return [{ kind: inheritsEntity(chain) ? ("edit-material" as const) : ("add-material" as const), material }];
@@ -274,17 +506,25 @@ export function reifyView(view: SelectedGraph, target: ReificationTarget, retain
         (tag) =>
           (tag.authority === "patch" || referencedTags.has(tag.name)) &&
           (!generatedPatchTags.has(tag.name) || referencedTags.has(tag.name)) &&
-          !inherited.definedTags.has(tag.name),
+          !inherited.generatedTags.has(tag.name),
       )
-      .map(({ name, nodes, edges, metadataSets }) => ({
-        kind: "define-tag" as const,
-        tag: { name, nodes, edges, metadataSets },
-      })),
+      .flatMap(({ name, nodes, edges, metadataSets }) => {
+        const supplied = inherited.definedTags.get(name) ?? [];
+        const tag = {
+          name,
+          nodes: nodes.filter((id) => !supplied.some((base) => base.nodes.includes(id))),
+          edges: edges.filter((id) => !supplied.some((base) => base.edges.includes(id))),
+          metadataSets: metadataSets.filter((id) => !supplied.some((base) => base.metadataSets.includes(id))),
+        };
+        if (supplied.length > 0 && !tag.nodes.length && !tag.edges.length && !tag.metadataSets.length) return [];
+        return [{ kind: "define-tag" as const, tag }];
+      }),
   ];
 
+  const copy = typeof destination === "string" ? namespaceCapture(view, { operations }, destination) : undefined;
   return {
-    bases: inherited.bases,
-    delta: { operations },
+    bases: bases ?? inherited.bases.map((graph) => captureBase(graph, view, operations, aliases)),
+    delta: copy?.delta ?? { operations },
     metadata: {
       ...target.metadata,
       citations: [
@@ -295,7 +535,7 @@ export function reifyView(view: SelectedGraph, target: ReificationTarget, retain
           formerBases: view.patchOrder.filter(
             (ref) => !sameExactPatchRef(ref, view.terminal) && !inherited.closure.has(exactPatchRefKey(ref)),
           ),
-          entities: {
+          entities: copy?.entities ?? {
             nodes: view.nodes.map(({ id }) => ({ source: id, target: id })),
             edges: view.edges.map(({ id }) => ({ source: id, target: id })),
             metadataSets: view.metadataSets.map(({ id }) => ({ source: id, target: id })),
@@ -308,4 +548,94 @@ export function reifyView(view: SelectedGraph, target: ReificationTarget, retain
       ],
     },
   };
+}
+
+/** Relocate only the Nodes authored by this capture, after its exact base takes are fixed. */
+export function relocateReifiedNodes(
+  content: PatchContent,
+  node: (id: NodeId) => NodeId,
+  aliases = NO_NODE_ALIASES,
+): PatchContent {
+  return relocateReified(content, node, { ...NO_NOTEBOOK_ALIASES, nodes: aliases });
+}
+
+/** Qualify the entities authored by this capture; retained references use their stored IDs. */
+export function relocateReifiedEntities(
+  content: PatchContent,
+  namespace: NodeNamespace | undefined,
+  aliases = NO_NOTEBOOK_ALIASES,
+): PatchContent {
+  if (namespace === undefined) return relocateReified(content, (id) => id, aliases);
+  const { node, edge, metadataSet } = publisherQualifiers(namespace);
+  return relocateReified(content, node, aliases, edge, metadataSet);
+}
+
+function relocateReified(
+  content: PatchContent,
+  node: (id: NodeId) => NodeId,
+  aliases: NotebookAliases,
+  edge?: (id: EdgeId) => EdgeId,
+  metadataSet?: (id: MetadataSetId) => MetadataSetId,
+): PatchContent {
+  const invert = <Id extends string>(map: ReadonlyMap<Id, Id>) =>
+    new Map(Array.from(map, ([qualified, relative]) => [relative, qualified] as const));
+  const nodes = invert(aliases.nodes);
+  const edges = invert(aliases.edges);
+  const metadataSets = invert(aliases.metadataSets);
+  const move = <Id extends string>(map: Map<Id, Id>, id: Id, qualify: (id: Id) => Id) => {
+    const target = qualify(id);
+    if (target !== id) map.set(id, target);
+  };
+  for (const op of content.delta.operations) {
+    if (op.kind === "add-node") move(nodes, op.node.id, node);
+    if (edge && op.kind === "add-edge") move(edges, op.edge.id, edge);
+    if (metadataSet && op.kind === "add-metadata-set") move(metadataSets, op.metadataSet.id, metadataSet);
+  }
+  if (!nodes.size && !edges.size && !metadataSets.size) return content;
+  const lookup =
+    <Id extends string>(map: ReadonlyMap<Id, Id>) =>
+    (id: Id) =>
+      map.get(id) ?? id;
+  const relocateNode = lookup(nodes);
+  const relocateEdge = lookup(edges);
+  const relocateMetadata = lookup(metadataSets);
+  const relocateTargets = <Id extends string>(
+    mappings: readonly EntityMapping<Id>[],
+    relocate: (id: Id) => Id,
+    kind: string,
+  ) => {
+    const relocated = mappings.map(({ source, target }) => ({ source, target: relocate(target) }));
+    if (new Set(relocated.map(({ target }) => target)).size !== relocated.length)
+      throw new PatchCompileError("duplicate-entity", `Two selected ${kind} would have the same capture identity`);
+    return relocated;
+  };
+  return {
+    ...content,
+    delta: {
+      operations: relocateOperations(content.delta, relocateNode, { edge: relocateEdge, metadata: relocateMetadata }),
+    },
+    metadata: {
+      ...content.metadata,
+      citations: content.metadata.citations.map((citation, index, citations) => {
+        if (index !== citations.length - 1 || citation.kind !== "reified_from") return citation;
+        const { entities } = citation;
+        return {
+          ...citation,
+          entities: {
+            ...entities,
+            nodes: nodes.size ? relocateTargets(entities.nodes, relocateNode, "Nodes") : entities.nodes,
+            edges: edges.size ? relocateTargets(entities.edges, relocateEdge, "Edges") : entities.edges,
+            metadataSets: metadataSets.size
+              ? relocateTargets(entities.metadataSets, relocateMetadata, "MetadataSets")
+              : entities.metadataSets,
+          },
+        };
+      }),
+    },
+  };
+}
+
+export function copyPatchGraph(graph: SelectedGraph, instanceId: PatchInstanceId): PatchCopy {
+  const flat = reifyView(graph, { metadata: { properties: {}, citations: [] } });
+  return namespaceCapture(graph, flat.delta, instanceId);
 }

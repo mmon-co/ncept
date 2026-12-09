@@ -5,6 +5,8 @@ import type { entrySchema } from "./entries";
 import type { learningReading } from "./reading";
 import type { z } from "zod";
 import { Button } from "./ui/button";
+import { LearnMap } from "./map";
+import { MissionShare } from "./mission-share";
 
 function MenuItem({
   hint,
@@ -44,7 +46,8 @@ export function MissionPage({
     method: "mission",
     input: { projectId, missionId },
   });
-  const [menu, setMenu] = useState<"skip" | "revise">();
+  const [menu, setMenu] = useState<"skip" | "revise" | "share">();
+  const [shareTitle, setShareTitle] = useState("");
   const [picking, setPicking] = useState(false);
   const [finishing, setFinishing] = useState(false);
   const [retiring, setRetiring] = useState(false);
@@ -88,9 +91,8 @@ export function MissionPage({
   const data = reading.data;
   if (!data) return <p role={reading.error ? "alert" : undefined}>{reading.error?.message ?? "Loading Mission…"}</p>;
   const stops = data.sections.flatMap((section) => section.lessons);
-  const activeIndex = stops.findIndex((stop) => stop.active);
-  const currentIndex = activeIndex >= 0 ? activeIndex : stops.findIndex((stop) => !stop.cleared);
-  const later = currentIndex < 0 ? [] : stops.slice(currentIndex + 1);
+  const here = stops.findIndex((stop) => stop.numbered && !stop.cleared);
+  const later = stops.filter((stop, index) => here >= 0 && index > here && !stop.cleared);
   const currentSection =
     data.sections.find((section) => section.lessons.some((stop) => stop.active)) ??
     data.sections.find((section) => section.lessons.some((stop) => !stop.cleared));
@@ -113,7 +115,7 @@ export function MissionPage({
         <div className="flex flex-wrap gap-4">
           <Button disabled={pending || data.retired} onClick={() => void open({ kind: "continue", missionId })}>
             {data.active ? "Continue" : "Start"}
-            {data.next ? " · " + data.next : ""} →
+            {data.active ? "" : data.checkIn ? " · Check-in" : data.next ? " · " + data.next : ""} →
           </Button>
           <Button
             variant="outline"
@@ -135,10 +137,21 @@ export function MissionPage({
           >
             Revise…
           </Button>
+          <Button
+            variant="outline"
+            aria-expanded={menu === "share"}
+            onClick={() => {
+              setMenu(menu === "share" ? undefined : "share");
+              setTelling(false);
+              setShareTitle(shareTitle || data.statement.replace(/\s+/g, " ").slice(0, 80));
+            }}
+          >
+            Share…
+          </Button>
         </div>
         {menu && (
           <section
-            aria-label={menu === "skip" ? "Skip" : "Revise"}
+            aria-label={menu === "skip" ? "Skip" : menu === "revise" ? "Revise" : "Share"}
             className="rounded-lg border border-border p-2 max-w-sm bg-popover text-popover-foreground space-y-1"
           >
             {menu === "skip" ? (
@@ -164,7 +177,7 @@ export function MissionPage({
                   Tell the tutor
                 </MenuItem>
               </>
-            ) : (
+            ) : menu === "revise" ? (
               <>
                 <MenuItem
                   disabled={pending || !data.canReviseLesson || data.retired}
@@ -188,7 +201,7 @@ export function MissionPage({
                   Finish…
                 </MenuItem>
               </>
-            )}
+            ) : null}
             {menu === "skip" && picking && (
               <section aria-label="Skip to" className="p-2 space-y-1">
                 {later.map((stop, index) => (
@@ -197,7 +210,7 @@ export function MissionPage({
                     disabled={pending || data.retired}
                     onClick={() => void open({ kind: "skip-to", missionId, stop: stop.skip })}
                   >
-                    {stop.checkpoint ? "Checkpoint: " : stop.number + " · "}
+                    {stop.number + " · "}
                     {stop.name}
                   </MenuItem>
                 ))}
@@ -235,6 +248,9 @@ export function MissionPage({
                 </div>
               </form>
             )}
+            {menu === "share" && (
+              <MissionShare projectId={projectId} missionId={missionId} title={shareTitle} setTitle={setShareTitle} />
+            )}
             {telling && (
               <form
                 className="p-2 space-y-3"
@@ -262,6 +278,9 @@ export function MissionPage({
           </section>
         )}
       </header>
+      <div className="h-56 overflow-hidden rounded-xl border border-border">
+        <LearnMap projectId={projectId} mission={missionId} still />
+      </div>
       {error && (
         <p role="alert" className="text-destructive">
           {error}
@@ -269,6 +288,15 @@ export function MissionPage({
       )}
       {data.active && !data.sections.some((section) => section.lessons.some((stop) => stop.active)) && (
         <p className="text-sm">Open · {sessions.find((session) => session.id === data.active)?.title ?? "Session"}</p>
+      )}
+      {data.checkIn && (
+        <p className="text-sm">
+          {data.checkIn.final
+            ? "Mission retrospective due"
+            : data.checkIn.required
+              ? "Check-in required before the next Lesson"
+              : "Check-in due"}
+        </p>
       )}
       <section
         aria-label="Itinerary"
@@ -295,13 +323,8 @@ export function MissionPage({
               return (
                 <div key={index} className={"px-4 py-3 text-sm " + (active ? "bg-accent" : "")}>
                   <div className="flex items-center gap-3">
-                    <span className="text-muted-foreground">
-                      {stop.cleared ? "✓" : stop.checkpoint ? "◇" : stop.number}
-                    </span>
-                    <span className="flex-1">
-                      {stop.checkpoint ? "Checkpoint: " : stop.kind === "review" ? "Review: " : ""}
-                      {stop.name}
-                    </span>
+                    <span className="text-muted-foreground">{stop.cleared ? "✓" : stop.number}</span>
+                    <span className="flex-1">{stop.name}</span>
                     <span className="text-xs text-muted-foreground">
                       {active
                         ? "open"

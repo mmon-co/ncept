@@ -1,9 +1,9 @@
 import { expect, test } from "bun:test";
 import { resolvePatchBundle, type PatchRevision } from "@mmon-co/ncept-core/patch";
-import { readTheoryState, type ChatContext, type LessonSnapshot } from "@mmon-co/ncept-core/theory";
+import { readTheoryState, type ChatContext, type CurrentLesson } from "@mmon-co/ncept-core/theory";
 import { defaultTheory, type DefaultState, type MilestoneDiagnosis } from "@mmon-co/ncept-default-theory";
 
-test("host milestone diagnosis reaches check-in; numbered Lessons close from Materials", () => {
+test("host milestone diagnosis reaches check-in separately from the Lesson recount", () => {
   const revision: PatchRevision = {
     ref: { identity: "patch-milestone-diagnosis", digest: `sha256:${"a".repeat(64)}` },
     bases: [],
@@ -34,7 +34,7 @@ test("host milestone diagnosis reaches check-in; numbered Lessons close from Mat
   };
   const graph = resolvePatchBundle({ terminal: revision.ref, revisions: [revision] });
   const now = "2026-10-09T06:00:00.000Z";
-  const lesson: LessonSnapshot = {
+  const lesson: CurrentLesson = {
     mission: { id: "mission-capstone", statement: "Perform the whole task." },
     number: 2,
     of: 2,
@@ -49,7 +49,17 @@ test("host milestone diagnosis reaches check-in; numbered Lessons close from Mat
     surface: "surface-milestone",
     mode: "lesson",
     about: ["node-capstone"],
-    entry: { kind: "lesson", lesson },
+    entry: { kind: "mission", id: lesson.mission.id },
+    lesson: {
+      here: lesson,
+      nodes: [],
+      edges: [],
+      alsoShown: [],
+      doneCount: 0,
+      complete: false,
+      minutesLeft: 0,
+      rough: false,
+    },
   };
   const tool = defaultTheory.modes.lesson.setup(ctx).next();
   if (!tool.done) throw new Error("Lesson setup unexpectedly requested an effect");
@@ -64,9 +74,10 @@ test("host milestone diagnosis reaches check-in; numbered Lessons close from Mat
     regressedComponents: ["node-component"],
   };
   const program = close.run({ op: "record", kind: "close-recount", input: {} }, ctx);
-  expect(() => program.next()).toThrow(
-    "The host closes Lessons when every focus Node\u0027s pedagogy:completion query holds",
-  );
+  expect(program.next()).toMatchObject({
+    done: true,
+    value: { capabilities: [{ label: "Capstone" }], practising: [] },
+  });
   // The host supplies diagnosis in the Checkpoint opening, never a close-recount input.
   const opening = {
     kind: "checkpoint" as const,
