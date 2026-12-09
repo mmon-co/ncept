@@ -57,6 +57,7 @@ import type {
   SessionOpening,
   SessionIntent,
 } from "./host.js";
+import { SessionEntryRefused } from "./host.js";
 import { checkedTimezone, learnerDayAt } from "./days.js";
 import {
   localPayload,
@@ -536,27 +537,28 @@ export class LearningHost<S> {
     const state = readMissionStates(await this.runtime.snapshot()).find(
       ({ reading }) => reading.mission.id === intent.missionId,
     );
-    if (!state || state.reading.run.retired?.outcome === "abandoned") throw new Error("Mission is not available");
+    if (!state || state.reading.run.retired?.outcome === "abandoned")
+      throw new SessionEntryRefused("Mission is not available");
     const { mission, run, next, path } = state.reading;
     const entry = { kind: "mission", id: mission.id } as const;
     if (intent.kind === "continue" && run.active) return this.open({ mode: "empty", resume: run.active });
-    if (run.retired) throw new Error("This Mission is finished");
+    if (run.retired) throw new SessionEntryRefused("This Mission is finished");
     if (intent.kind === "skip-lesson" || intent.kind === "skip-to")
       return this.open({ mode: "lesson", skip: { ...intent, mission: mission.id } });
     if (intent.kind === "tell-tutor" && !intent.request.trim())
-      throw new Error("Tell the tutor what you want to change");
+      throw new SessionEntryRefused("Tell the tutor what you want to change");
     if (intent.kind === "revise-lesson") {
       const view = await this.runtime.snapshot();
       const active = sessionStates(view.profile).find(({ id }) => id === run.active);
       if (active?.mode !== "lesson" || active.entry?.kind !== "mission" || !path || !lessonHere(path))
-        throw new Error("There is no active Lesson to revise");
+        throw new SessionEntryRefused("There is no active Lesson to revise");
       return this.open({ mode: "lesson", entry });
     }
     if (intent.kind === "tell-tutor" || intent.kind === "revise-route" || !mission.targets.length)
       return this.open({ mode: "charting", entry: { kind: "mission", id: mission.id } });
     if (state.entry) return this.open({ mode: "charting", entry: state.entry });
     const stop = next[0];
-    if (!stop) throw new Error("This Mission has no following stop; revise the route or finish it");
+    if (!stop) throw new SessionEntryRefused("This Mission has no following stop; revise the route or finish it");
     return this.open({ mode: "lesson", entry });
   }
   async open(input: SessionOpening): Promise<HostSession> {
@@ -566,8 +568,9 @@ export class LearningHost<S> {
     if (input.skip) {
       if (input.resume || input.entry) throw new Error("A skip cannot resume or supply an entry");
       const reading = (await this.missionReadings()).find(({ mission }) => mission.id === input.skip?.mission);
-      if (!reading) throw new Error("Unknown Mission");
-      if (reading.run.retired) throw new Error("A finished Mission can only continue or resume a Session");
+      if (!reading) throw new SessionEntryRefused("Unknown Mission");
+      if (reading.run.retired)
+        throw new SessionEntryRefused("A finished Mission can only continue or resume a Session");
       const path = reading.path;
       if (!path) throw new Error("Theory provides no Mission path");
       const stops = path.sections.flatMap(({ lessons }) => lessons);
@@ -579,9 +582,9 @@ export class LearningHost<S> {
           ? stops.findIndex((stop, position) => position > now && !stop.cleared)
           : stops.findIndex((stop) => stop.kind === skip.stop.kind && stop.number === skip.stop.number);
       if (index < 0 || !stops[index])
-        throw new Error("This Mission has no following stop; revise the route or finish it");
+        throw new SessionEntryRefused("This Mission has no following stop; revise the route or finish it");
       if (now < 0 || index <= now || stops[index].cleared)
-        throw new Error("Choose an uncleared stop after the current Lesson");
+        throw new SessionEntryRefused("Choose an uncleared stop after the current Lesson");
       skipped = stops.slice(now, index).filter((stop) => stop.numbered && !stop.cleared);
       const stop = stops[index];
       skipSection = path.sections.find(({ lessons }) => lessons.includes(stop));
@@ -734,7 +737,7 @@ export class LearningHost<S> {
     const path = readMissions(view).find(({ mission }) => mission.id === missionId)?.path;
     const here = path && lessonHere(path)?.section;
     if ([here, destination].some((section) => section && sectionCoarseNodes(view.graph, section).length > 0))
-      throw new Error("Complete the check-in before starting the next Lesson");
+      throw new SessionEntryRefused("Complete the check-in before starting the next Lesson");
   }
   async switchMode(session: LocalSession, to: ModeSwitch): Promise<void> {
     const view = await this.runtime.snapshot();
