@@ -1,13 +1,23 @@
 import { expect, test } from "bun:test";
-import { compileGraph, compileGraphDiff, GraphDiffCompileError } from "../../src/patch/compile";
+import {
+  candidateRevision,
+  compileGraph,
+  compileSparseGraphDiff,
+  emptyPatch,
+  extractSparseClosure,
+  GraphDiffCompileError,
+  packPatchContent,
+  NO_NODE_ALIASES,
+  sparseNotebookSelection,
+  resolvePatchBundle,
+  resolveSparsePatch,
+  sparseStoreFromBundle,
+  sparseStoreFromPacked,
+} from "../../src/patch";
+import { compileDiff } from "./compile-diff";
 import type { ClosedPatchBundle, NodeId, PatchRevision, ResolvedGraph, SemanticOperation } from "../../src/patch/model";
 
-const revision: PatchRevision = {
-  ref: {
-    identity: "patch-linear-algebra",
-
-    digest: `sha256:${"a".repeat(64)}`,
-  },
+const revision: PatchRevision = candidateRevision("patch-linear-algebra", {
   bases: [],
 
   metadata: {
@@ -61,11 +71,11 @@ const revision: PatchRevision = {
       },
     ],
   },
-};
+});
 
 const bundle: ClosedPatchBundle = { terminal: revision.ref, revisions: [revision] };
 
-test("a proposed graph diff reports its target cone and suspicious fan-in", () => {
+test("a proposed graph diff reports its target cone and suspicious fan-in", async () => {
   const fan = Array.from({ length: 6 }, (_, index) => `node-fan-${index}` as const);
   const operations = fan.flatMap((node, index) => [
     { kind: "add-node" as const, node: { id: node } },
@@ -87,7 +97,7 @@ test("a proposed graph diff reports its target cone and suspicious fan-in", () =
     },
   ]);
 
-  const { report } = compileGraphDiff(bundle, operations, ["node-vectors"]);
+  const { report } = await compileDiff(bundle, operations, ["node-vectors"]);
 
   expect(report).toMatchObject({
     valid: true,
@@ -117,9 +127,9 @@ test("a proposed graph diff reports its target cone and suspicious fan-in", () =
   });
 });
 
-test("an invalid proposed graph diff returns structural and target failures together", () => {
+test("an invalid proposed graph diff returns structural and target failures together", async () => {
   try {
-    compileGraphDiff(
+    await compileDiff(
       bundle,
       [
         { kind: "add-node", node: { id: "node-unlabelled" } },
@@ -293,8 +303,44 @@ test("content source follows the effective display label after metadata edits", 
   });
 });
 
-const templateRevision: PatchRevision = {
-  ref: { identity: "patch-language-template", digest: `sha256:${"b".repeat(64)}` },
+test("a Node's effective display:description projects beside its label", () => {
+  const described = (
+    identity: `patch-${string}`,
+    digit: string,
+    description: string,
+    bases: PatchRevision[],
+  ): PatchRevision => ({
+    ...revision,
+    ref: { ...revision.ref, identity, digest: `sha256:${digit.repeat(64)}` },
+    bases: bases.map((base) => base.ref),
+    delta: {
+      operations: [
+        {
+          kind: "add-metadata-set",
+          metadataSet: {
+            id: "metadata-vectors",
+            subjects: [{ kind: "node", id: "node-vectors" }],
+            properties: { "display:label": "Vectors", "display:description": description },
+          },
+        },
+      ],
+    },
+  });
+  const first = described("patch-describe", "d", "Arrows you can add and scale.", [revision]);
+  const revised = described("patch-describe-again", "e", "Lists of numbers you can add and scale.", [first, revision]);
+
+  const graph = compileGraph({
+    bundle: { terminal: revised.ref, revisions: [revised, first, revision] },
+    annotations: {},
+  });
+
+  expect(graph.nodes.find((node) => node.id === "node-vectors")?.description).toBe(
+    "Lists of numbers you can add and scale.",
+  );
+  expect(graph.nodes.find((node) => node.id === "node-spans")).not.toHaveProperty("description");
+});
+
+const templateRevision: PatchRevision = candidateRevision("patch-language-template", {
   bases: [],
   metadata: { properties: { "patch:title": "Language template" }, citations: [] },
   delta: {
@@ -325,7 +371,7 @@ const templateRevision: PatchRevision = {
       { kind: "define-tag", tag: { name: "lesson:first-words", nodes: ["node-lexicon"], edges: [], metadataSets: [] } },
     ],
   },
-};
+});
 const templateBundle: ClosedPatchBundle = { terminal: templateRevision.ref, revisions: [templateRevision] };
 
 function elaboration(child: NodeId, parent: NodeId): SemanticOperation[] {
@@ -347,8 +393,8 @@ function membership(diff: { graph: ResolvedGraph }, node: NodeId): string[] {
   return diff.graph.tags.filter((tag) => tag.nodes.includes(node)).map(({ name }) => name);
 }
 
-test("a new prerequisite of an elaborate Node joins its authored method tags, but not lesson tags", () => {
-  const diff = compileGraphDiff(
+test("a new prerequisite of an elaborate Node joins its authored method tags, but not lesson tags", async () => {
+  const diff = await compileDiff(
     templateBundle,
     [...elaboration("node-words", "node-lexicon"), ...elaboration("node-verbs", "node-grammar")],
     ["node-lexicon"],
@@ -357,14 +403,97 @@ test("a new prerequisite of an elaborate Node joins its authored method tags, bu
   // Grammar is not marked elaborate, so its new prerequisite has nothing to follow.
   expect(membership(diff, "node-verbs")).toEqual([]);
   // The returned operations alone reproduce the membership.
-  expect(membership(compileGraphDiff(templateBundle, diff.operations, ["node-lexicon"]), "node-words")).toEqual([
+  expect(membership(await compileDiff(templateBundle, diff.operations, ["node-lexicon"]), "node-words")).toEqual([
     "language",
     "strand:lexicon",
   ]);
 });
 
-test("an explicit tag definition is the complete membership and excludes a prerequisite", () => {
-  const diff = compileGraphDiff(
+test("sparse Notebook compilation resolves its candidate and fetches only newly demanded base labels", async () => {
+  const full = candidateRevision(templateRevision.ref.identity, templateRevision);
+  const base = candidateRevision("patch-base", revision);
+  const dependent = candidateRevision("patch-dependent", { ...emptyPatch(), bases: [base.ref] });
+  const notebook = candidateRevision("patch-notebook", {
+    ...emptyPatch(),
+    bases: [full.ref, { ...dependent.ref, take: "needed" }],
+    delta: {
+      operations: [{ kind: "add-metadata-set", metadataSet: { id: "metadata-old", subjects: [], properties: {} } }],
+    },
+  });
+  const revisions = [full, base, dependent, notebook];
+  const bundle = { terminal: notebook.ref, revisions };
+  const packed = revisions.map(packPatchContent);
+  const store = sparseStoreFromPacked(packed);
+  const pages = new Map(packPatchContent(base).manifest.nodeMetadataChunks);
+  const fresh = pages.get("node-spans")?.[0];
+  const absent = pages.get("node-vectors")?.[0];
+  if (!fresh || !absent) throw new Error("expected separate label pages");
+  const selection = sparseNotebookSelection(packPatchContent(notebook).manifest, NO_NODE_ALIASES);
+  const previous = await extractSparseClosure(notebook.ref, store, { selection });
+  expect(new Map(previous.chunks).has(fresh)).toBe(false);
+  expect((await resolveSparsePatch(notebook.ref, sparseStoreFromBundle(previous), { selection })).graph).toEqual(
+    resolvePatchBundle(bundle, undefined, selection),
+  );
+  const reads = new Set<string>();
+  const input = {
+    terminal: notebook.ref,
+    store: {
+      ...store,
+      async getChunk(d: typeof notebook.ref.digest) {
+        reads.add(d);
+        return d === absent ? undefined : store.getChunk(d);
+      },
+    },
+  };
+  const operations: SemanticOperation[] = [
+    ...elaboration("node-words", "node-lexicon"),
+    { kind: "add-edge", edge: { id: "edge-fresh", from: "node-words", to: "node-spans" } },
+  ];
+  const args = [
+    operations,
+    ["node-words"],
+    [{ kind: "based_on", source: full.ref }],
+    ["metadata-old"],
+    selection,
+  ] as const;
+  const { content, ...diff } = await compileSparseGraphDiff(input, ...args);
+  const next = candidateRevision(notebook.ref.identity, content);
+  expect(diff.report.compiledAgainst).toEqual(notebook.ref);
+  expect(diff.graph).toEqual(
+    resolvePatchBundle({ terminal: next.ref, revisions: [full, base, dependent, next] }, undefined, selection),
+  );
+  expect(membership(diff, "node-words")).toEqual(["language", "strand:lexicon"]);
+  expect(reads.has(fresh)).toBe(true);
+  expect(reads.has(absent)).toBe(false);
+
+  for (const [invalid, expected] of [
+    [[{ kind: "add-node", node: { id: "node-unlabelled" } }], { missingDisplayLabels: ["node-unlabelled"] }],
+    [
+      [{ kind: "add-edge", edge: { id: "edge-missing", from: "node-words", to: "node-absent" } }],
+      { danglingEndpoints: [{ edge: "edge-missing", missing: ["node-absent", "node-words"] }] },
+    ],
+    [
+      [{ kind: "add-edge", edge: { id: "edge-loop", from: "node-lexicon", to: "node-lexicon" } }],
+      { cycles: [["node-lexicon"]] },
+    ],
+  ] satisfies [SemanticOperation[], object][]) {
+    const report = async (run: () => unknown) => {
+      try {
+        await run();
+      } catch (e) {
+        if (e instanceof GraphDiffCompileError) return e.report;
+        throw e;
+      }
+      throw new Error("expected compilation to fail");
+    };
+    expect(
+      await report(() => compileSparseGraphDiff(input, invalid, [], [], ["metadata-old"], selection)),
+    ).toMatchObject({ valid: false, ...expected });
+  }
+});
+
+test("an explicit tag definition is the complete membership and excludes a prerequisite", async () => {
+  const diff = await compileDiff(
     templateBundle,
     [
       ...elaboration("node-words", "node-lexicon"),

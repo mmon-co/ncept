@@ -1,6 +1,6 @@
 {
   "name": "@mmon-co/ncept-pi",
-  "version": "0.3.2",
+  "version": "0.4.0",
   "description": "Learn in pi from a Profile directory you own",
   "keywords": [
     "pi-package"
@@ -12,7 +12,7 @@
     "directory": "packages/pi"
   },
   "bin": {
-    "ncept-pi": "dist/cli.js"
+    "concept-pi": "dist/cli.js"
   },
   "files": [
     "dist",
@@ -32,13 +32,13 @@
     }
   },
   "scripts": {
-    "build": "bun run --cwd ../local build && bun run --cwd ../default-theory build && tsc -p tsconfig.build.json",
+    "build": "bun run --cwd ../local build && tsc -p tsconfig.build.json",
     "prepack": "bun run build"
   },
   "dependencies": {
     "@mmon-co/ncept-core": "^0.4.0",
     "@mmon-co/ncept-default-theory": "^3.0.0",
-    "@mmon-co/ncept-local": "^0.3.1"
+    "@mmon-co/ncept-local": "^0.4.0"
   },
   "devDependencies": {
     "@earendil-works/pi-ai": "1.5.0",

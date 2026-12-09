@@ -1,4 +1,4 @@
-import { isNodeId, type EdgeId, type NodeId, type ResolvedGraph } from "../patch/index.js";
+import { isNodeId, type EdgeId, type Material, type NodeId, type ResolvedGraph } from "../patch/index.js";
 import type { ModeEntry, SessionMode } from "./modes.js";
 import type { TheoryMigration } from "./migrations.js";
 import type { MissionRun, MissionRunReading } from "../run.js";
@@ -72,15 +72,6 @@ export type Lesson = Readonly<{
   numberOffset?: number;
   /** Optional captured identity facts, independent of future numbering. */
   tag?: string;
-  milestone?: NodeId;
-  /** The check-in after `milestone`; absent for the check-in before the first span. */
-  checkpoint?: Readonly<{
-    milestone?: NodeId;
-    required: boolean;
-    final?: true;
-    /** Host-inserted update stop; never emitted by the theory's graph-only path. */
-    updates?: readonly { patch: string; title: string; version: string }[];
-  }>;
 }>;
 export type MissionPath = Readonly<{
   /** Earliest clock instant requiring a fresh path read; input changes always invalidate it. */
@@ -96,7 +87,7 @@ export interface LessonActivity {
   readonly surface: string;
   readonly activeMs: number;
   readonly startedAt: string;
-  readonly kind: "lesson" | "review";
+  readonly kind: "lesson";
   /** Nodes touched by the Session's Records, including its related Material surfaces. */
   readonly nodes: readonly NodeId[];
   /** Related Material surfaces owned by the same Session. */
@@ -139,10 +130,28 @@ export type PathContext = EstimateContext &
     minutes: number;
   }>;
 export type PathSelection = Pick<PathContext, "targets" | "past" | "retired">;
+/** What to do now on one Mission: any sitting may be suggested, never stored. */
+export type Suggestion = Readonly<
+  | { kind: "check-in" }
+  /** Flashcards scoped to the Mission's due cards; one due card is enough. */
+  | { kind: "cards"; count: number }
+  /** Enter the Mission: resume its active Session or open one. */
+  | { kind: "chat" }
+>;
+/** Host facts beside the Mission's computed future; only the host knows these. */
+export type SuggestContext = Readonly<{
+  future: MissionFuture;
+  /** A check-in is due on this Mission (the host's due check-in reading). */
+  checkIn: boolean;
+  /** The Mission's active Session was last active within the current learner day. */
+  activeToday: boolean;
+  /** Due cards on the Mission's View. */
+  dueCards: number;
+}>;
 export type PathInputs = Omit<PathContext, keyof PathSelection>;
 export type MissionFuture = MissionPath &
   Readonly<{
-    /** Ordered upcoming stops; sections retain the structural syllabus and checkpoint addresses. */
+    /** Ordered upcoming stops; sections retain the structural syllabus. */
     future: readonly Lesson[];
   }>;
 
@@ -154,6 +163,12 @@ export type CurrentLesson = Readonly<{
   name: string;
   section: Readonly<{ number: number; milestone: NodeId; name: string }>;
   nodes: readonly NodeId[];
+  position?: LessonPosition;
+}>;
+/** The structural route around the current Lesson, without estimates or upcoming work. */
+export type LessonPosition = Readonly<{
+  sections: readonly Readonly<{ number: number; milestone: NodeId; cleared: boolean }>[];
+  previousCleared?: Pick<LessonReading, "number" | "name" | "nodes">;
 }>;
 export type LessonNodeReading = Readonly<{
   id: NodeId;
@@ -189,11 +204,20 @@ export type MissionContext = Readonly<{
   change: string;
   statement: string;
   shortName?: string;
+  plan?: string;
   nodes: readonly NodeId[];
   targets?: readonly NodeId[];
   priority: number;
+  /** When present, numbered Lessons clear by these host-confirmed Nodes rather than Theory progress. */
+  clearedLessonNodes?: readonly NodeId[];
   /** Learner-scoped run reading. The host selects upcoming stops from readMissionPath. */
   run?: MissionRunReading & Readonly<{ next: readonly LessonReading[] }>;
+}>;
+/** A host-authored Material may be openable by identity without a portable content attachment. */
+export type AuthoredMaterial = Readonly<{
+  material: Pick<Material, "playground" | "type" | "id" | "about"> &
+    Partial<Pick<Material, "content" | "meta" | "dependsOn">>;
+  provenance: readonly { readonly kind: "application"; readonly session: string }[];
 }>;
 export type ChatContext<S> = Context<S> &
   Readonly<{
@@ -219,6 +243,8 @@ export type ChatContext<S> = Context<S> &
     /** The current Lesson and checklist, from the same reading as the header. */
     lesson?: LessonProgress;
     openSurfaces?: readonly { readonly surface: SurfaceId; readonly about: readonly NodeId[] }[];
+    /** Live Materials the host can resolve outside the Patch graph, for the requested reading. */
+    authoredMaterials?: readonly AuthoredMaterial[];
   }>;
 export type ChatSetup<S = unknown> = Readonly<{
   /** Stable instructions placed before the conversation. */
@@ -267,6 +293,8 @@ export interface Theory<S, Outcomes extends Record<string, unknown> = Record<str
   path?(context: PathContext): MissionFuture;
   /** Reuse one graph, time and evidence reading across different Mission selections. */
   preparePath?(inputs: PathInputs, state: S): (selection: PathSelection) => MissionFuture;
+  /** What to do now; undefined when the Mission is done. A theory without it gets `{ kind: "chat" }`. */
+  suggest?(context: SuggestContext): Suggestion | undefined;
   readonly tags: readonly string[];
   readonly outcomes: { readonly [K in keyof Outcomes]: (payload: unknown) => payload is Outcomes[K] };
   /** A historical act's meaning, from its accepted evidence rather than present progress. */

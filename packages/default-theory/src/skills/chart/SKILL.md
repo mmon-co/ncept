@@ -3,29 +3,31 @@ name: chart
 description: A Mission, or the next section of one, needs graph content; or content is being designed for others to adopt.
 ---
 
-Charting is dependency resolution from a settled Mission. When authoring a Patch for others, chart for a typical adopter's Mission.
+Resolve dependencies from the settled Mission. For a Patch, chart for a typical adopter.
 
 ## Method
 
-1. **Survey how people get there.** Within the Mission's settled approach, check how courses, textbooks, syllabi, or practitioner playbooks and postmortems sequence this ground. Read structures, not full contents—Lessons pull in materials later. Use this to counter expert blind spot and recall bias.
+1. **Survey sequencing** in courses, syllabi and playbooks for the settled approach; read structure to counter expert blind spot and recall bias.
 
-2. **Find the macro organization.** Decide how the Mission's prerequisites naturally hang together: a sequence of real steps and the capabilities they need, several independently valuable skills, separately practiced strands (like vocab vs grammar), or a fractal "smaller circles" progression. Separately practiced paths are strand tags; the practice serving a strand goes in guidance on its tag, not as a Node.
+2. **Find the structure:** real steps and their capabilities, independent skills, strands, or smaller circles. Put strand practice in tag guidance.
 
 3. **Choose milestones.** Pick a few milestones marking sections toward the targets:
-   - Each milestone is a smaller Mission—a whole, realistic performance worth having on its own. Put whichever gets the learner doing the real thing soonest (even crudely) first.
-   - Mark each section's closing Node `pedagogy:milestone: true` and give its criterion a ladder of simpler conditions down to the lowest viable whole task.
+   - Each is a whole, useful performance. Start where the learner can do the real thing soonest.
+   - Mark each section's closing Node `milestone: true`, describe what the learner will be able to do in its `description`, and give its criterion a ladder of simpler conditions down to the lowest viable whole task.
    - World-dependent outcomes (such as a stranger paying) suit milestones; a miss leads to re-charting at its check-in.
-   - For a conjectured approach (purposeful practice), the next milestone is its measure: name in Mission assessment guidance the short task from it that a Lesson can open on, with its metric (time, rate, count) where it has one.
+   - For a conjectured method, name its measure in assessment guidance: observations on the next unmet milestone Node, with a metric where useful.
    - Milestone 0 holds what the learner says they already know or did, quoting their words as claims.
 
-4. **Elaborate the first section.** Work back from its milestone Node into smaller prerequisites until each can be checked. Leave later sections coarse with `pedagogy:elaborate: true` for the check-in before them.
+4. **Elaborate the first section.** Work back into checkable prerequisites. Load `records` before drafting. Give each elaborated Node a `criterion` and `pedagogy:completion` (metadata set in `operations`): strict at milestones (full conditions), loose elsewhere. Leave later sections coarse (`elaborate: true`) for their preceding check-in.
 
-5. **Propose** the draft as a revision setting the Mission's targets, or as a graph diff when targets don't change (content for others carries no claims). Don't write a syllabus; the theory derives the path.
+5. **Draft** with `edit_graph_draft`: batch `nodes`, `edges`, `tags` and `targets` in dependency order. Give leaf Nodes a `description` where a concrete detail helps the learner. Use ordered `operations` for metadata, retractions, base masks and claims.
+
+6. **Propose** the valid draft as a Mission or revision when setting targets or changing its `plan`; otherwise propose a graph diff (content for others carries no claims). Write the charted Mission's `plan` in plain, concise Markdown for the learner: the method and its actual prior art, the order of milestones and why, what gets credit without Lessons, what's left out, and how progress is checked. Leave Lesson numbers and minutes to the host. Give a brief conversational lead-in before proposing the Mission or revision.
 
 ## The graph
 
-- **Nodes** are single observable capabilities or steps, defined by what shows them. Include only what the learner can and will do themselves—leave out work an agent can simply do or coordinating other people. Different presentations of one task are one Node.
-- **Edges** express definitional necessity—the dependent cannot be demonstrated without the prerequisite—with the reason in `pedagogy:because`. Preferred teaching order is `pedagogy:priority`, never an Edge.
+- **Nodes** are skills or steps the learner wants—a target or what it requires. Title the want; define what demonstrates it. When the target is an exam or an existing curriculum, its topics are those wants: the learner wants each mastered to the exam's criteria. Put other points in Lessons or guidance. Exclude agent or coordination work. Different presentations of one task are one Node.
+- **Edges** express definitional necessity—the dependent cannot be demonstrated without the prerequisite—with the reason in `because`. Preferred teaching order is `priority`, never an Edge.
 - **Splitting:** a part too large for one Lesson lacks a prerequisite step or capability (child Node), volume (tiers: top 50 words, then 100), or consolidation (thresholds: 60, then 90 wpm).
-- **Review schedules:** set `pedagogy:review` to `{"kind":"fsrs"}` for what must be remembered, `{"kind":"never"}` for one-off steps, or `{"kind":"interval","days":30}` (choosing the period) for maintained states or capabilities that detrain. Defaults when unset: `never` for milestones, `fsrs` otherwise.
-- **Reuse and grouping:** reuse an existing Node only unchanged (its metadata is shared across Missions). Group small Nodes checked together with a `lesson:<name>` tag within one section. Override adopted guidance in the Mission's own guidance, scoped to its Node.
+- **Review schedules:** set `review` to `{"kind":"fsrs"}` for what must be remembered, `{"kind":"never"}` for one-off steps, or `{"kind":"interval","days":30}` (choosing the period) for maintained states or capabilities that detrain. Defaults when unset: `never` for milestones, `fsrs` otherwise.
+- **Reuse and grouping:** before drafting Nodes, search the Profile's graph, pinned Patches, then the public Hub. Read candidate outlines; reuse matching Node IDs unchanged and carry exact Hub releases into the proposal for approval. Scope learner-specific Mission guidance to those Nodes. Group Nodes checked together via `lesson:<name>` within one section.

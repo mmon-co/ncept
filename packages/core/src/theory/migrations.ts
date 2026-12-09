@@ -4,6 +4,7 @@ import {
   resolveNotebookRevision,
   type ResolvedGraph,
   exactPatchRefKey,
+  NO_NODE_ALIASES,
   notebookSelection,
   resolvePatchBundle,
   revisionContent,
@@ -51,6 +52,11 @@ export function theoryPinMigration(
   const plan = planTheoryMigration(theory, requirement);
   const rewrites = plan.steps.some((step) => step.migratePatch || step.migrate || step.migrateOutcome);
   return rewrites ? undefined : plan.requirement;
+}
+
+/** A release can stay packed when its pin needs no Patch rewrite. */
+export function theoryPatchNeedsMigration(theory: MigrationTheory, requirement: TheoryRequirement): boolean {
+  return planTheoryMigration(theory, requirement).steps.some((step) => step.migratePatch !== undefined);
 }
 
 export type TheoryProfileMigrationResult = Readonly<{
@@ -101,10 +107,11 @@ export function migrateTheoryPatchClosure(
     if (!revision) throw new Error("Incomplete Patch closure");
     const pin = declared.get(key) ?? inherited;
     const authoredBases = revision.bases;
-    const bases = authoredBases.map((base) => visit(base, pin).ref);
+    const relinkBase = (base: PatchContent["bases"][number]) => ({ ...base, ...visit(base, pin).ref });
+    const bases = authoredBases.map(relinkBase);
     const basesChanged = bases.some((base, i) => base.digest !== revision.bases[i]?.digest);
     function relink(content: PatchContent): PatchContent {
-      const pointers = content.bases === authoredBases ? bases : content.bases.map((base) => visit(base, pin).ref);
+      const pointers = content.bases === authoredBases ? bases : content.bases.map(relinkBase);
       if (pointers.every((base, i) => base.digest === content.bases[i]?.digest)) return content;
       return {
         ...content,
@@ -123,7 +130,7 @@ export function migrateTheoryPatchClosure(
       resolve(candidate) {
         const at = candidate ? candidateRevision(ref.identity, relink(candidate)) : revision;
         contents.set(at.ref.digest, revisionContent(at));
-        return resolveNotebookRevision(at.ref, contents).graph;
+        return resolveNotebookRevision(at.ref, contents, NO_NODE_ALIASES).graph;
       },
     });
     const next = candidateRevision(ref.identity, relink(content));
@@ -205,5 +212,5 @@ function validateLiveBundle(profile: Profile): void {
       throw new Error(`Theory migration Patch content does not match ${revision.ref.identity}@${revision.ref.digest}`);
   }
   // Resolution checks the exact closure, including duplicate/unused revisions and base conflicts.
-  resolvePatchBundle(profile.patches, undefined, notebookSelection(profile.patches));
+  resolvePatchBundle(profile.patches, undefined, notebookSelection(profile.patches, NO_NODE_ALIASES));
 }

@@ -172,7 +172,7 @@ function isSchedulerKind(kind: unknown): kind is keyof typeof schedulers {
   return typeof kind === "string" && Object.hasOwn(schedulers, kind);
 }
 
-export function validateReviewSchedule(value: unknown): void {
+export function validateReviewSchedule(value: unknown): asserts value is ReviewSchedule | undefined {
   if (value === undefined) return;
   if (
     typeof value === "object" &&
@@ -198,16 +198,6 @@ export function prepareReviewReplay(schedule: ReviewSchedule): Replay {
     case "never":
       return schedulers.never.replay;
   }
-}
-
-export function sameReviewCurve(a: NodeSchedule, b: NodeSchedule): boolean {
-  if (a.lastReview !== b.lastReview) return false;
-  return a.kind === "fsrs"
-    ? b.kind === "fsrs" &&
-        a.stability === b.stability &&
-        a.stabilityFast === b.stabilityFast &&
-        a.difficulty === b.difficulty
-    : b.kind === "interval" && a.days === b.days;
 }
 
 export function retrievabilityAt(schedule: ReplayedSchedule, time: number): number {
