@@ -90,6 +90,14 @@ export type SessionIntent =
   | Readonly<{ kind: "continue" | "revise-lesson" | "revise-route"; missionId: string }>
   | Readonly<{ kind: "tell-tutor"; missionId: string; request: string }>
   | Readonly<{ kind: "new-mission" }>;
+/** The current learning state refuses this entry. */
+export class SessionEntryRefused extends Error {
+  override readonly name = "SessionEntryRefused";
+}
+/** pi loads extensions with separate module caches, so constructor identity is not shared. */
+export function isSessionEntryRefused(error: unknown): error is SessionEntryRefused {
+  return error instanceof Error && error.name === "SessionEntryRefused";
+}
 export interface Host {
   readonly profile: ProfileDirectory;
   readonly sessions: {
