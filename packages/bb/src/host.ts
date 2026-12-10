@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { readFile, realpath, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
-import { experimental_defineHostEntry } from "@get-bb/plugin-sdk/host";
+import { experimental_defineHostEntry, type ExperimentalHostRpcContext } from "@get-bb/plugin-sdk/host";
 import { getAgentDir, ProjectTrustStore } from "@earendil-works/pi-coding-agent";
 import { initProject } from "@mmon-co/ncept-pi";
 import {
@@ -58,8 +58,11 @@ export default experimental_defineHostEntry({
       }
     },
     shareSignedIn: () => hasHubCredentials(hub),
-    shareSignIn: async ({ directory }) => {
-      const signIn = await beginHubBrowserSignIn({ ...hub, userAgent: `ncept-bb/${metadata.version}` });
+    shareSignIn: async ({ directory }, context?: ExperimentalHostRpcContext) => {
+      // Release followers have called this exported handler directly, outside BB's host RPC.
+      if (typeof context?.experimental_retainWorker !== "function")
+        throw new Error("Start Common Concept sign-in from the Mission Share form in BB.");
+      const signIn = await beginHubBrowserSignIn({ ...hub, userAgent: `ncept-bb/${metadata.version} (host-rpc)` });
       const attempt = randomUUID();
       signIns.set(attempt, { directory, signIn, polling: false });
       setTimeout(() => signIns.delete(attempt), signIn.expiresAt - Date.now()).unref();
