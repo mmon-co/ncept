@@ -16,7 +16,7 @@ import {
 } from "@mmon-co/ncept-local";
 import { isMissionRevision, isRunActiveChange, lessonHere, type NodeId } from "@mmon-co/ncept-core";
 import { defaultTheory, homeDefaultRecords } from "@mmon-co/ncept-default-theory";
-import { version } from "../package.json" with { type: "json" };
+import metadata from "../package.json" with { type: "json" };
 import { handoffSchema, hostContract } from "./contract";
 import { settleGraph } from "./graph-positions";
 
@@ -59,7 +59,7 @@ export default experimental_defineHostEntry({
     },
     shareSignedIn: () => hasHubCredentials(hub),
     shareSignIn: async ({ directory }) => {
-      const signIn = await beginHubBrowserSignIn({ ...hub, userAgent: `ncept-bb/${version}` });
+      const signIn = await beginHubBrowserSignIn({ ...hub, userAgent: `ncept-bb/${metadata.version}` });
       const attempt = randomUUID();
       signIns.set(attempt, { directory, signIn, polling: false });
       setTimeout(() => signIns.delete(attempt), signIn.expiresAt - Date.now()).unref();
