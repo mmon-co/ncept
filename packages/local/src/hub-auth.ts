@@ -63,7 +63,7 @@ export async function hasHubCredentials(options: HubOptions): Promise<boolean> {
 }
 
 export async function beginHubBrowserSignIn(options: HubOptions): Promise<HubBrowserSignIn> {
-  return (await HubAuth.open(hubBaseUrl(options.url) + "/mcp", options)).beginBrowserSignIn();
+  return (await HubAuth.open(hubBaseUrl(options.url) + "/mcp", options)).beginBrowserSignIn(options.userAgent);
 }
 
 export class HubSignInRequired extends Error {
@@ -199,7 +199,7 @@ export class HubAuth implements OAuthClientProvider {
     await rename(temporary, this.path);
   }
   /** The browser can be on another machine. Keep the PKCE verifier and claim secret in this process. */
-  async beginBrowserSignIn(): Promise<HubBrowserSignIn> {
+  async beginBrowserSignIn(userAgent?: string): Promise<HubBrowserSignIn> {
     const path = this.resource.replace(/\/mcp$/, "/bb-sign-in");
     const attempt = new HubAuth(this.resource, this.path, this.openUrl);
     attempt.transient = true;
@@ -209,7 +209,7 @@ export class HubAuth implements OAuthClientProvider {
     const send = (body: { secret: string } | { claimHash: string }) =>
       fetch(path, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", ...(userAgent ? { "User-Agent": userAgent } : {}) },
         body: JSON.stringify({ state, ...body }),
         redirect: "error",
         signal: AbortSignal.timeout(10_000),
