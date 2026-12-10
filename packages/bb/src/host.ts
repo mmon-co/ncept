@@ -59,9 +59,10 @@ export default experimental_defineHostEntry({
     },
     shareSignedIn: () => hasHubCredentials(hub),
     shareSignIn: async ({ directory }, context?: ExperimentalHostRpcContext) => {
-      // Distinguish SDK-dispatched calls from direct invocations of the exported handler.
-      const contextMarker = typeof context?.experimental_retainWorker === "function" ? " (host-rpc)" : "";
-      const signIn = await beginHubBrowserSignIn({ ...hub, userAgent: `ncept-bb/${metadata.version}${contextMarker}` });
+      // Release followers have called this exported handler directly, outside BB's host RPC.
+      if (typeof context?.experimental_retainWorker !== "function")
+        throw new Error("Start Common Concept sign-in from the Mission Share form in BB.");
+      const signIn = await beginHubBrowserSignIn({ ...hub, userAgent: `ncept-bb/${metadata.version} (host-rpc)` });
       const attempt = randomUUID();
       signIns.set(attempt, { directory, signIn, polling: false });
       setTimeout(() => signIns.delete(attempt), signIn.expiresAt - Date.now()).unref();
