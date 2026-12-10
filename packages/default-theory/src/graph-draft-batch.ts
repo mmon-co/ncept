@@ -2,6 +2,7 @@ import {
   contentDigest,
   isNodeId,
   NODE_CRITERION_PROPERTY,
+  NODE_DESCRIPTION_PROPERTY,
   NODE_ELABORATE_PROPERTY,
   NODE_LABEL_PROPERTY,
   type EdgeId,
@@ -18,6 +19,7 @@ export type GraphDraftBatchInput = {
   nodes?: {
     id: NodeId;
     label: string;
+    description?: string;
     criterion?: string;
     priority?: number;
     milestone?: boolean;
@@ -47,6 +49,7 @@ const properties = {
       {
         id: nodeId,
         label: string,
+        description: { ...string, pattern: "\\S", description: "Learner-facing description of the Node." },
         criterion: string,
         priority,
         milestone: flag,
@@ -119,6 +122,7 @@ function identifiedEdge(value: unknown, path: string): EdgeId {
 const digestSuffix = (value: unknown) => contentDigest(value).slice("sha256:".length);
 
 const nodeMetadata = {
+  description: [NODE_DESCRIPTION_PROPERTY, "string"],
   criterion: [NODE_CRITERION_PROPERTY, "string"],
   priority: ["pedagogy:priority", "number"],
   milestone: ["pedagogy:milestone", "boolean"],

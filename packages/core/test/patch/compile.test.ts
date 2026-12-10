@@ -303,6 +303,43 @@ test("content source follows the effective display label after metadata edits", 
   });
 });
 
+test("a Node's effective display:description projects beside its label", () => {
+  const described = (
+    identity: `patch-${string}`,
+    digit: string,
+    description: string,
+    bases: PatchRevision[],
+  ): PatchRevision => ({
+    ...revision,
+    ref: { ...revision.ref, identity, digest: `sha256:${digit.repeat(64)}` },
+    bases: bases.map((base) => base.ref),
+    delta: {
+      operations: [
+        {
+          kind: "add-metadata-set",
+          metadataSet: {
+            id: "metadata-vectors",
+            subjects: [{ kind: "node", id: "node-vectors" }],
+            properties: { "display:label": "Vectors", "display:description": description },
+          },
+        },
+      ],
+    },
+  });
+  const first = described("patch-describe", "d", "Arrows you can add and scale.", [revision]);
+  const revised = described("patch-describe-again", "e", "Lists of numbers you can add and scale.", [first, revision]);
+
+  const graph = compileGraph({
+    bundle: { terminal: revised.ref, revisions: [revised, first, revision] },
+    annotations: {},
+  });
+
+  expect(graph.nodes.find((node) => node.id === "node-vectors")?.description).toBe(
+    "Lists of numbers you can add and scale.",
+  );
+  expect(graph.nodes.find((node) => node.id === "node-spans")).not.toHaveProperty("description");
+});
+
 const templateRevision: PatchRevision = candidateRevision("patch-language-template", {
   bases: [],
   metadata: { properties: { "patch:title": "Language template" }, citations: [] },

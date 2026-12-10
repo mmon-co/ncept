@@ -1,5 +1,6 @@
 import { canonicalJson, contentDigest, isContentDigest, type ContentDigest } from "../digest.js";
 import {
+  isMissionPlan,
   isReifiedMissionOrigin,
   latestMissionRevision,
   type ProfileLogEntry,
@@ -25,6 +26,8 @@ export interface ReifiedMission extends PatchCapabilities {
   readonly objectSubject?: string | null;
   readonly guidance?: readonly GuidanceEntry[];
   readonly assessment?: readonly GuidanceEntry[];
+  /** The portable Mission's learner-facing plan (`Mission.plan`). */
+  readonly plan?: string;
   readonly origin?: ReifiedMissionOrigin;
 }
 
@@ -74,6 +77,7 @@ const missionFields = new Set<string>([
   "objectSubject",
   "guidance",
   "assessment",
+  "plan",
   "skills",
   "tools",
   "origin",
@@ -102,6 +106,7 @@ function isReifiedMission(item: unknown): item is ReifiedMission {
     (item.objectSubject === undefined || item.objectSubject === null || typeof item.objectSubject === "string") &&
     (item.guidance === undefined || isGuidanceEntries(item.guidance)) &&
     (item.assessment === undefined || isGuidanceEntries(item.assessment)) &&
+    (item.plan === undefined || isMissionPlan(item.plan)) &&
     (item.skills === undefined || isPatchSkillEntries(item.skills)) &&
     (item.tools === undefined || isPatchToolEntries(item.tools)) &&
     (item.origin === undefined || isReifiedMissionOrigin(item.origin))
@@ -235,6 +240,7 @@ export function reifyProfileMissions(
     missions.push({
       id: missionId,
       statement: mission.statement,
+      ...(mission.plan === undefined ? {} : { plan: mission.plan }),
       shortName: mission.statement,
       targetNodes: mission.targets.map((target) => node(target.node)),
       ...(mission.guidance === undefined ? {} : { guidance: relocateGuidance(mission.guidance, node) }),

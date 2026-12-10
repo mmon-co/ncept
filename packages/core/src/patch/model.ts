@@ -135,6 +135,8 @@ export interface StructureNode {
  * the properties authoring writes and projection and the Instruments read.
  */
 export const NODE_LABEL_PROPERTY = "display:label";
+/** Learner-facing account of a Node (on a milestone: what the learner will be able to do); non-blank text. */
+export const NODE_DESCRIPTION_PROPERTY = "display:description";
 export const NODE_CRITERION_PROPERTY = "pedagogy:criterion";
 export const NODE_KNOWLEDGE_TYPE_PROPERTY = "pedagogy:knowledge-type";
 export const NODE_THRESHOLD_PROPERTY = "pedagogy:threshold";
@@ -326,6 +328,7 @@ export interface SelectedGraph extends ResolvedGraph {}
 export interface VisualNode {
   readonly id: NodeId;
   readonly label: string;
+  readonly description?: string;
   readonly groupId: PatchId;
   readonly rank: number;
   readonly tags: readonly Tag[];

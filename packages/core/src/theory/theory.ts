@@ -163,6 +163,12 @@ export type CurrentLesson = Readonly<{
   name: string;
   section: Readonly<{ number: number; milestone: NodeId; name: string }>;
   nodes: readonly NodeId[];
+  position?: LessonPosition;
+}>;
+/** The structural route around the current Lesson, without estimates or upcoming work. */
+export type LessonPosition = Readonly<{
+  sections: readonly Readonly<{ number: number; milestone: NodeId; cleared: boolean }>[];
+  previousCleared?: Pick<LessonReading, "number" | "name" | "nodes">;
 }>;
 export type LessonNodeReading = Readonly<{
   id: NodeId;
@@ -198,9 +204,12 @@ export type MissionContext = Readonly<{
   change: string;
   statement: string;
   shortName?: string;
+  plan?: string;
   nodes: readonly NodeId[];
   targets?: readonly NodeId[];
   priority: number;
+  /** When present, numbered Lessons clear by these host-confirmed Nodes rather than Theory progress. */
+  clearedLessonNodes?: readonly NodeId[];
   /** Learner-scoped run reading. The host selects upcoming stops from readMissionPath. */
   run?: MissionRunReading & Readonly<{ next: readonly LessonReading[] }>;
 }>;
