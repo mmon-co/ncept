@@ -127,6 +127,49 @@ test("a proposed graph diff reports its target cone and suspicious fan-in", asyn
   });
 });
 
+test("a proposed graph diff refuses repeated prerequisites only on added Edges", async () => {
+  const third: SemanticOperation[] = [
+    { kind: "add-node", node: { id: "node-scalars" } },
+    {
+      kind: "add-metadata-set",
+      metadataSet: {
+        id: "metadata-scalars",
+        subjects: [{ kind: "node", id: "node-scalars" }],
+        properties: { "display:label": "Scalars" },
+      },
+    },
+  ];
+  const fresh = {
+    kind: "add-edge",
+    edge: { id: "edge-scalars-vectors", from: "node-scalars", to: "node-vectors" },
+  } as const;
+  const twin = {
+    kind: "add-edge",
+    edge: { id: "edge-spans-vectors-copy", from: "node-spans", to: "node-vectors" },
+  } as const;
+  const targets = ["node-vectors"] as const;
+
+  expect(
+    await compileDiff(
+      bundle,
+      [...third, fresh, { ...fresh, edge: { ...fresh.edge, id: "edge-scalars-vectors-copy" } }],
+      targets,
+    ).catch(String),
+  ).toContain("keep one Edge per prerequisite");
+  expect(await compileDiff(bundle, [twin], targets).catch(String)).toContain("repeats edge-spans-vectors");
+  expect((await compileDiff(bundle, [...third, fresh], targets)).report.cone.edges).toEqual([
+    "edge-scalars-vectors",
+    "edge-spans-vectors",
+  ]);
+
+  const legacy = candidateRevision(revision.ref.identity, {
+    ...revision,
+    delta: { operations: [...revision.delta.operations, twin] },
+  });
+  const { report } = await compileDiff({ terminal: legacy.ref, revisions: [legacy] }, third, targets);
+  expect(report.cone.edges).toEqual(["edge-spans-vectors", "edge-spans-vectors-copy"]);
+});
+
 test("an invalid proposed graph diff returns structural and target failures together", async () => {
   try {
     await compileDiff(

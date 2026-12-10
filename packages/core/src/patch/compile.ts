@@ -320,6 +320,17 @@ function finishDiff(
     targets,
   );
   if (!report.valid) throw new GraphDiffCompileError(report);
+  // Check only proposed Edges, so an unrelated edit can leave existing twins alone.
+  for (const op of operations) {
+    if (op.kind !== "add-edge") continue;
+    const twin = graph.edges.find(
+      ({ id, from, to }) => id !== op.edge.id && from === op.edge.from && to === op.edge.to,
+    );
+    if (twin)
+      throw new Error(
+        `Edge ${op.edge.id} repeats ${twin.id} (${op.edge.from} → ${op.edge.to}); keep one Edge per prerequisite`,
+      );
+  }
   return { graph, report, operations, citations, retractions };
 }
 
