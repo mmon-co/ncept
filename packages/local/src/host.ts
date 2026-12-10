@@ -145,7 +145,7 @@ export interface Host {
   };
 }
 export interface HubOptions {
-  /** Product/version token for anonymous Hub reads; defaults to @mmon-co/ncept-local's installed version. */
+  /** Product/version token for anonymous Hub reads and hosted browser sign-in POSTs. */
   readonly userAgent?: string;
   /** Application base URL, including /ncept on the hosted product. Defaults to https://co.mmon.co/ncept. */
   readonly url?: string;
