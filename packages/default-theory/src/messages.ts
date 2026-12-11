@@ -34,6 +34,8 @@ export const defaultTheoryMessages = {
   "default.observation.rating.Easy": { en: "Easy", "zh-CN": "轻松" },
   "default.observation.state.complete": { en: "complete", "zh-CN": "已完成" },
   "default.observation.state.incomplete": { en: "incomplete", "zh-CN": "未完成" },
+  "default.feature-use.done": { en: "Complete", "zh-CN": "已完成" },
+  "default.feature-use.open": { en: "Not yet complete", "zh-CN": "尚未完成" },
   "default.state.done": { en: "Demonstrated", "zh-CN": "已掌握" },
   "default.state.tentative": { en: "Probably known", "zh-CN": "可能已掌握" },
   "default.state.open": { en: "Unknown", "zh-CN": "未知" },

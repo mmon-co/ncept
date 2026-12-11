@@ -279,7 +279,7 @@ function* setup(
   const { documents, candidates } = documentListing(ctx);
   const offered = linkedDocuments(ctx, documents, ctx.tutorMessages ?? []);
   const retention = dueNodes(ctx);
-  const missions = ctx.missions?.map(({ clearedLessonNodes: _clearedLessonNodes, plan: _plan, ...mission }) => mission);
+  const missions = ctx.missions?.map(({ plan: _plan, ...mission }) => mission);
   const entry = ctx.entry;
   const missionId = entry?.kind === "checkpoint" ? entry.missionId : entry?.kind === "mission" ? entry.id : undefined;
   const plan = here === undefined ? ctx.missions?.find(({ id }) => id === missionId)?.plan : undefined;

@@ -11,6 +11,7 @@ import {
   completionBoundary,
   prepareCompletionHistory,
   type Completion,
+  type CompletionBinding,
   type CompletionObservation,
   type CompletionProgress,
 } from "./completion.js";
@@ -614,6 +615,7 @@ export interface NodeState {
   readonly completion: CompletionProgress & { readonly query?: Completion };
   /** Effective operation receipts; these do not change competence labels or schedules. */
   readonly featureUses: readonly Observation<FeatureUse>[];
+  readonly featureUseComplete?: boolean;
   readonly label: NodeLabel;
   readonly lastSuccess?: string;
   readonly aidedPractice: number;
@@ -664,7 +666,7 @@ export function defaultNodeCompletion(
   graph: ResolvedGraph,
   node: NodeId,
   index?: Pick<DefaultGraphIndex, "metadata" | "patchOrder">,
-): Completion | undefined {
+): CompletionBinding | undefined {
   const value = lastMetadataContribution(
     graph,
     (index === undefined
@@ -680,7 +682,7 @@ export function defaultNodeCompletion(
   )?.value;
   // The revision-minting boundary validates this theory-owned metadata shape.
   // eslint-disable-next-line typescript/consistent-type-assertions
-  return value as Completion | undefined;
+  return value as CompletionBinding | undefined;
 }
 /** Stable authoring provenance, rather than the terminal of an unrelated graph edit. */
 export function completionNodeRef(graph: ResolvedGraph, node: NodeId, nodeIds?: ReadonlySet<NodeId>): NodeRef {
@@ -1483,9 +1485,14 @@ export function initDefaultState(graph: ResolvedGraph): TheoryState<DefaultState
   let evidenceKey = {};
   let indicatorKey = {};
   const graphIndex = indexDefaultGraph(graph);
+  const featureCompletion = new Set<NodeId>();
   const plans = new Map(
     graph.nodes.flatMap(({ id }) => {
       const query = defaultNodeCompletion(graph, id, graphIndex);
+      if (query === "feature-use") {
+        featureCompletion.add(id);
+        return [];
+      }
       return query === undefined ? [] : [[id, { query, evaluate: compileCompletion(query, id) }] as const];
     }),
   );
@@ -1584,6 +1591,7 @@ export function initDefaultState(graph: ResolvedGraph): TheoryState<DefaultState
       nodes[id] = {
         ...facts,
         featureUses,
+        ...(featureCompletion.has(id) && { featureUseComplete: featureUses.length > 0 }),
         reviewCleared: reviewClearances.get(id) ?? false,
         ...(schedule === undefined ? {} : { schedule }),
       };

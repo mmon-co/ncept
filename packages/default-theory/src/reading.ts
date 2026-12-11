@@ -15,8 +15,22 @@ import { prepareLessonTiming, type LessonTiming } from "./timing.js";
 /** Read a frozen default assessment through the same boundary as a live projection. */
 export function defaultTagProgress(tags: readonly Tag[]): NodeProgress {
   const display = tags.find(({ tag }) => tag === "demonstrated" || tag === "probably-known" || tag === "unknown");
-  const status = display?.tag === "demonstrated" ? "done" : display?.tag === "probably-known" ? "tentative" : "open";
-  const key = `default.state.${status}` as const;
+  const feature = tags.find(({ tag }) => tag === "feature-use:complete" || tag === "feature-use:pending");
+  const status = feature
+    ? feature.tag === "feature-use:complete"
+      ? "done"
+      : "open"
+    : display?.tag === "demonstrated"
+      ? "done"
+      : display?.tag === "probably-known"
+        ? "tentative"
+        : "open";
+  const key = feature
+    ? status === "done"
+      ? "default.feature-use.done"
+      : "default.feature-use.open"
+    : (`default.state.${status}` as const);
+  const checklist = feature ? key : (`default.checklist.${status}` as const);
   const values = display?.message?.values;
   const summary =
     typeof values?.counts === "string"
@@ -39,8 +53,8 @@ export function defaultTagProgress(tags: readonly Tag[]): NodeProgress {
     caption: { id: key, defaultMessage: defaultTheoryMessages[key].en },
     ...(summary === undefined ? {} : { summary }),
     checklistCaption: {
-      id: `default.checklist.${status}`,
-      defaultMessage: defaultTheoryMessages[`default.checklist.${status}`].en,
+      id: checklist,
+      defaultMessage: defaultTheoryMessages[checklist].en,
     },
   };
 }

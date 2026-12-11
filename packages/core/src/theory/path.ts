@@ -49,27 +49,15 @@ export function prepareEstimate(
   return theory.prepareEstimate?.(context) ?? ((lessons: readonly Lesson[]) => theory.estimate(context, lessons));
 }
 
-/** Numbering is structural and includes cleared Lessons. The Theory estimates costs and supplies
- * progress unless the host supplies Nodes for Lesson clearance. */
-export function readMissionPath(
-  path: MissionPath,
-  theory: PathTheory,
-  context: EstimateContext,
-  clearedLessonNodes?: readonly NodeId[],
-): MissionPathReading {
+/** Numbering is structural and includes cleared Lessons. */
+export function readMissionPath(path: MissionPath, theory: PathTheory, context: EstimateContext): MissionPathReading {
   let number = 0;
-  const progress =
-    clearedLessonNodes === undefined
-      ? theory.progress(
-          context.graph,
-          context.projection,
-          path.sections.flatMap(({ lessons }) => lessons.flatMap(({ nodes }) => nodes)),
-        )
-      : undefined;
-  const cleared = (id: NodeId) =>
-    clearedLessonNodes !== undefined
-      ? clearedLessonNodes.includes(id)
-      : progress?.[id] !== undefined && progress[id].status !== "open";
+  const progress = theory.progress(
+    context.graph,
+    context.projection,
+    path.sections.flatMap(({ lessons }) => lessons.flatMap(({ nodes }) => nodes)),
+  );
+  const cleared = (id: NodeId) => progress[id] !== undefined && progress[id].status !== "open";
   const estimateScope = prepareEstimate(theory, context);
   const estimate = estimateScope(path.sections.flatMap(({ lessons }) => lessons));
   return {

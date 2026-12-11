@@ -208,8 +208,6 @@ export type MissionContext = Readonly<{
   nodes: readonly NodeId[];
   targets?: readonly NodeId[];
   priority: number;
-  /** When present, numbered Lessons clear by these host-confirmed Nodes rather than Theory progress. */
-  clearedLessonNodes?: readonly NodeId[];
   /** Learner-scoped run reading. The host selects upcoming stops from readMissionPath. */
   run?: MissionRunReading & Readonly<{ next: readonly LessonReading[] }>;
 }>;
