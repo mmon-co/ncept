@@ -216,7 +216,9 @@ export class HubAuth implements OAuthClientProvider {
       });
     const startedAt = Date.now();
     const started = await send({ claimHash });
-    if (!started.ok) throw new Error("Common Concept sign-in is unavailable");
+    // A 403 names the client upgrade the Hub requires.
+    if (!started.ok)
+      throw new Error((started.status === 403 && (await started.text())) || "Common Concept sign-in is unavailable");
     const config: unknown = await started.json();
     if (
       !config ||
