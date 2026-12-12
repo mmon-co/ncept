@@ -32,12 +32,19 @@ export function settleGraph(universe: {
   if (up) {
     const targets = new Set(universe.edges.map((edge) => edge.to));
     for (const node of universe.nodes) if (!targets.has(node.id)) levels.set(node.id, 0);
-    for (let pass = 0; pass < universe.nodes.length; pass++)
+    for (let pass = 0; pass < universe.nodes.length; pass++) {
+      let changed = false;
       for (const edge of universe.edges) {
         const from = levels.get(edge.from);
-        if (from !== undefined && from + 1 > (levels.get(edge.to) ?? -1)) levels.set(edge.to, from + 1);
+        if (from !== undefined && from + 1 > (levels.get(edge.to) ?? -1)) {
+          levels.set(edge.to, from + 1);
+          changed = true;
+        }
       }
+      if (!changed) break;
+    }
   }
+  const boxes = universe.labelsBeside && universe.nodes.map((node) => nameBox(node.label ?? ""));
   forceSimulation(particles)
     .force(
       "links",
@@ -53,12 +60,7 @@ export function settleGraph(universe: {
     // mission-phone.html): the Mission's own path climbs the middle, other Missions' branches to either side.
     .force("charge", forceManyBody().strength(up ? -200 : -210))
     // The default document labels hang below marks; Mission labels sit beside them.
-    .force(
-      "collision",
-      universe.labelsBeside
-        ? rectangleCollision(universe.nodes.map((node) => nameBox(node.label ?? "")))
-        : forceCollide(up ? 80 : 100).iterations(3),
-    )
+    .force("collision", boxes ? rectangleCollision(boxes) : forceCollide(up ? 80 : 100).iterations(3))
     .force(
       "x",
       up
@@ -73,11 +75,8 @@ export function settleGraph(universe: {
     )
     .stop()
     .tick(300);
-  if (universe.labelsBeside) {
-    const bodies = bodiesOf(
-      particles,
-      universe.nodes.map((node) => nameBox(node.label ?? "")),
-    );
+  if (boxes) {
+    const bodies = bodiesOf(particles, boxes);
     // The simulation's forces can still leave overlaps; sweeps of the same push end only when none remain.
     for (let sweep = 0; sweep < 200 && separate(bodies, 1); sweep++);
   }
@@ -132,11 +131,15 @@ const bodiesOf = (points: readonly { x: number; y: number }[], boxes: readonly B
 function separate(bodies: readonly Body[], share: number): boolean {
   let moved = false;
   bodies.forEach((one, index) => {
-    for (const other of bodies.slice(index + 1)) {
-      const [a, b] = [one.point, other.point];
+    const a = one.point;
+    for (let j = index + 1; j < bodies.length; j++) {
+      const other = bodies[j];
+      if (!other) continue;
+      const b = other.point;
       const overlapX = (a.x <= b.x ? one : other).box.width - Math.abs(a.x - b.x);
+      if (overlapX <= 0) continue;
       const overlapY = (a.y <= b.y ? one : other).box.height - Math.abs(a.y - b.y);
-      if (overlapX <= 0 || overlapY <= 0) continue;
+      if (overlapY <= 0) continue;
       moved = true;
       const axis = overlapY <= overlapX ? "y" : "x";
       const push = ((axis === "y" ? overlapY : overlapX) / 2) * share + 0.5;
