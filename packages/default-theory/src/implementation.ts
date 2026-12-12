@@ -3,15 +3,24 @@ import { chat, modes } from "./chat.js";
 import { describeDefaultObservation } from "./history.js";
 import { event } from "./event.js";
 import { isAttemptOutcome, isQuizOutcome } from "./outcomes.js";
-import { isCompletionOutcome } from "./state.js";
-import { defaultTags } from "./tags.js";
-import { preparePathDefault } from "./path.js";
-import { reader } from "./reader.js";
+import { DEFAULT_THEORY_REF, initDefaultState, isCompletionOutcome } from "./state.js";
+import { defaultTags, projectDefault } from "./tags.js";
+import { pathDefault, preparePathDefault, suggestDefault } from "./path.js";
+import { progressDefault, estimateDefault, prepareEstimateDefault } from "./reading.js";
 
+/** The single default implementation assembly. */
 export const implementation = {
-  ...reader,
+  id: DEFAULT_THEORY_REF.theory,
+  version: DEFAULT_THEORY_REF.version,
   migrations,
+  initState: initDefaultState,
+  project: projectDefault,
+  progress: progressDefault,
+  estimate: estimateDefault,
+  prepareEstimate: prepareEstimateDefault,
+  path: pathDefault,
   preparePath: preparePathDefault,
+  suggest: suggestDefault,
   describeObservation: describeDefaultObservation,
   tags: defaultTags,
   outcomes: {

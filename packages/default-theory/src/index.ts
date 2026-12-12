@@ -1,16 +1,10 @@
 import { implementation } from "./implementation.js";
-import { reader } from "./reader.js";
-import { theoryContent } from "./release.js";
+import { defaultReadingTheory } from "./reader.js";
 
-export { defaultPathTheory } from "./reader.js";
+export * from "./reader.js";
 
 /** Build metadata identifies the Theory's source and dependencies; semver ranges ignore it. */
-const version = `${reader.version}+${theoryContent}`;
-export const defaultReadingTheory = { ...reader, version };
-// Mark the spread as pure so bundlers can drop the tutor and Skills from the reading worker.
-export const defaultTheory = /* @__PURE__ */ (() => ({ ...implementation, version }))();
-/** The range a new Profile accepts: the default Theory's current minor, which a patch deploy keeps. */
-export const DEFAULT_THEORY_REQUIREMENT = { theory: defaultReadingTheory.id, range: "~1.4" } as const;
+export const defaultTheory = { ...implementation, version: defaultReadingTheory.version };
 export * from "./path.js";
 export * from "./reading.js";
 export * from "./timing.js";
