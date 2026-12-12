@@ -118,10 +118,15 @@ export function retire(run: MissionRun, outcome: "achieved" | "abandoned", at: s
 
 /** Attachment order, not path order or the number of times a Session was resumed. */
 export function sessionNumber(run: MissionRun, session: SessionRef): string | undefined {
+  return sessionNumbers(run.past, session).get(session);
+}
+
+/** Number the whole history in one pass, or stop at a single requested Session. */
+export function sessionNumbers(past: readonly PastEntry[], through?: SessionRef): ReadonlyMap<SessionRef, string> {
   let topLevel = 0;
   const children = new Map<SessionRef, number>();
   const numbers = new Map<SessionRef, string>();
-  for (const entry of run.past) {
+  for (const entry of past) {
     if (entry.kind !== "session") continue;
     let number: string | undefined;
     if (entry.parent === undefined) number = String(++topLevel);
@@ -132,9 +137,9 @@ export function sessionNumber(run: MissionRun, session: SessionRef): string | un
       if (parent !== undefined) number = `${parent}.${position}`;
     }
     if (number !== undefined) numbers.set(entry.session, number);
-    if (entry.session === session) return number;
+    if (entry.session === through) break;
   }
-  return undefined;
+  return numbers;
 }
 
 export type MissionRunReading = Readonly<
