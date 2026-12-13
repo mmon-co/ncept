@@ -216,7 +216,7 @@ function includeSubjects(graph: ResolvedGraph, subjects: readonly MetadataSubjec
   }
 }
 
-function resolvedTagMembers(graph: ResolvedGraph, name: string, tags?: TagIndex): Fragment {
+function tagFragment(graph: ResolvedGraph, name: string, tags?: TagIndex): Fragment {
   if (name.startsWith("is:") && tags === undefined)
     throw new PatchCompileError("unknown-tag", `theory tag '${name}' requires a TagIndex`);
   const tag =
@@ -227,11 +227,7 @@ function resolvedTagMembers(graph: ResolvedGraph, name: string, tags?: TagIndex)
   for (const id of tag.nodes)
     if (!graph.nodes.some((node) => node.id === id))
       throw new PatchCompileError("dangling-tag", `tag '${name}' targets missing node '${id}'`);
-  return tagMembersFragment(graph, name, tag);
-}
-
-function tagFragment(graph: ResolvedGraph, name: string, tags?: TagIndex): Fragment {
-  const fragment = resolvedTagMembers(graph, name, tags);
+  const fragment = tagMembersFragment(graph, name, tag);
   for (const metadata of graph.metadataSets)
     if (metadata.subjects.some((subject) => subjectInFragment(graph, subject, fragment)))
       fragment.metadataSets.add(metadata.id);
@@ -579,10 +575,7 @@ export function takeBase(
 
 /** The Node IDs in graph order, without projecting the selected Materials or metadata. */
 export function selectNodeIds(graph: ResolvedGraph, query: GraphQuery, tags?: TagIndex): NodeId[] {
-  const term = parseGraphQuery(query);
-  // Tag counts need the subjects of the tag's own MetadataSets. Finding other
-  // metadata about those subjects cannot add any Nodes.
-  const { nodes } = "tag" in term ? resolvedTagMembers(graph, term.tag, tags) : evaluate(graph, term, tags);
+  const { nodes } = evaluate(graph, parseGraphQuery(query), tags);
   return graph.nodes.filter(({ id }) => nodes.has(id)).map(({ id }) => id);
 }
 
