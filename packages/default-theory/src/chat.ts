@@ -394,6 +394,11 @@ export const modes = {
         then: "aside",
         carry: { kind: "compacted", focus: "Re-chart the current Lesson and its blockers" },
       },
+      {
+        mode: "authoring",
+        then: "aside",
+        carry: { kind: "compacted", focus: "Author or rework Materials for the current Lesson" },
+      },
     ],
     setup: (ctx) => setup(ctx, "lesson"),
   },
