@@ -1,4 +1,5 @@
 import type { Lesson, LessonPosition, MissionPath, Theory, EstimateContext } from "./theory.js";
+import { contentDigest } from "../digest.js";
 import type { NodeId } from "../patch/index.js";
 /** Number is a future address, independent of Session attachment order. */
 export type LessonReading = Lesson &
@@ -73,10 +74,15 @@ export function prepareEstimate(
   return theory.prepareEstimate?.(context) ?? ((lessons: readonly Lesson[]) => theory.estimate(context, lessons));
 }
 
+/** A sitting's stop is identified by its Node set, not its address or name. */
+export function lessonStopId(nodes: readonly NodeId[]): string {
+  return contentDigest([...new Set(nodes)].sort());
+}
+
 /** Numbering is structural and includes cleared Lessons. */
 export function readMissionPath(path: MissionPath, theory: PathTheory, context: EstimateContext): MissionPathReading {
   const { sections, lessonCount } = numberMissionPath(path);
-  const taught = new Set(context.activities.flatMap(({ nodes }) => nodes));
+  const sat = new Set(context.activities.flatMap(({ satStops }) => satStops));
   const progress = theory.progress(
     context.graph,
     context.projection,
@@ -96,7 +102,7 @@ export function readMissionPath(path: MissionPath, theory: PathTheory, context: 
           ...lesson,
           number,
           cleared: done,
-          ...(done ? { origin: lesson.nodes.some((node) => taught.has(node)) ? "lesson" : "credited" } : {}),
+          ...(done ? { origin: sat.size > 0 && sat.has(lessonStopId(lesson.nodes)) ? "lesson" : "credited" } : {}),
           minutes: estimateScope([lesson]).minutes,
         };
       }),
