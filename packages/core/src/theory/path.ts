@@ -1,7 +1,8 @@
 import type { Lesson, LessonPosition, MissionPath, Theory, EstimateContext } from "./theory.js";
 import type { NodeId } from "../patch/index.js";
 /** Number is a future address, independent of Session attachment order. */
-export type LessonReading = Lesson & Readonly<{ number: number; cleared: boolean; minutes?: number }>;
+export type LessonReading = Lesson &
+  Readonly<{ number: number; cleared: boolean; origin?: "lesson" | "credited"; minutes?: number }>;
 export type MissionPathReading = Readonly<{
   validUntil?: string;
   sections: readonly {
@@ -19,6 +20,28 @@ export type MissionPathReading = Readonly<{
 /** Numbering is a Theory-declared fact, never inferred from a kind name. */
 export const isNumberedStop = (stop: Pick<Lesson, "numbered">) => stop.numbered;
 
+/** Placement can have a Lesson address without counting toward the Lesson total. */
+export const isCountedLesson = (stop: Pick<LessonReading, "numbered" | "number">) => stop.numbered && stop.number > 0;
+
+/** Number all structural stops before applying progress or estimates. */
+export function numberMissionPath(path: MissionPath) {
+  let lessonCount = 0;
+  const sections = path.sections.map(({ milestone, lessons }, index) => {
+    const number = index + (path.zeroBased ? 0 : 1);
+    // Only a lone placement Lesson takes 0. With prerequisites, keep the whole span at distinct addresses.
+    const placement = number === 0 && lessons.filter(isNumberedStop).length === 1;
+    return {
+      number,
+      milestone,
+      lessons: lessons.map((lesson) => ({
+        lesson,
+        number: isNumberedStop(lesson) ? (placement ? 0 : ++lessonCount) : lessonCount + (lesson.numberOffset ?? 0),
+      })),
+    };
+  });
+  return { sections, lessonCount };
+}
+
 /** "Here": the first numbered Lesson on the path with an open Node, read afresh each turn.
  * A chat Session on a Mission works here; the stops after it are what comes next. */
 export function lessonHere(
@@ -32,8 +55,9 @@ export function lessonPosition(reading: MissionPathReading, current: number): Le
   let previousCleared: LessonPosition["previousCleared"];
   const sections = reading.sections.map(({ number: section, milestone, lessons }) => {
     const numbered = lessons.filter(isNumberedStop);
-    for (const { number, name, nodes, cleared } of numbered)
-      if (cleared && number < current) previousCleared = { number, ...(name === undefined ? {} : { name }), nodes };
+    for (const { number, name, nodes, cleared, origin } of numbered)
+      if (cleared && number < current)
+        previousCleared = { number, ...(name === undefined ? {} : { name }), nodes, origin: origin ?? "credited" };
     return { number: section, milestone, cleared: numbered.every(({ cleared }) => cleared) };
   });
   return { sections, ...(previousCleared === undefined ? {} : { previousCleared }) };
@@ -51,7 +75,8 @@ export function prepareEstimate(
 
 /** Numbering is structural and includes cleared Lessons. */
 export function readMissionPath(path: MissionPath, theory: PathTheory, context: EstimateContext): MissionPathReading {
-  let number = 0;
+  const { sections, lessonCount } = numberMissionPath(path);
+  const taught = new Set(context.activities.flatMap(({ nodes }) => nodes));
   const progress = theory.progress(
     context.graph,
     context.projection,
@@ -62,19 +87,23 @@ export function readMissionPath(path: MissionPath, theory: PathTheory, context: 
   const estimate = estimateScope(path.sections.flatMap(({ lessons }) => lessons));
   return {
     ...(path.validUntil === undefined ? {} : { validUntil: path.validUntil }),
-    sections: path.sections.map((section, index) => ({
-      number: index + (path.zeroBased ? 0 : 1),
-      milestone: section.milestone,
-      lessons: section.lessons.map((lesson) => ({
-        ...lesson,
-        number: lesson.numbered ? ++number : number + (lesson.numberOffset ?? 0),
-        cleared: isNumberedStop(lesson) && lesson.nodes.every(cleared),
-        minutes: estimateScope([lesson]).minutes,
-      })),
-      minutesLeft: estimateScope(section.lessons).minutes,
+    sections: sections.map(({ number, milestone, lessons }) => ({
+      number,
+      milestone,
+      lessons: lessons.map(({ lesson, number }): LessonReading => {
+        const done = isNumberedStop(lesson) && lesson.nodes.every(cleared);
+        return {
+          ...lesson,
+          number,
+          cleared: done,
+          ...(done ? { origin: lesson.nodes.some((node) => taught.has(node)) ? "lesson" : "credited" } : {}),
+          minutes: estimateScope([lesson]).minutes,
+        };
+      }),
+      minutesLeft: estimateScope(lessons.map(({ lesson }) => lesson)).minutes,
     })),
     warnings: path.warnings,
-    lessonCount: path.sections.reduce((total, section) => total + section.lessons.filter(isNumberedStop).length, 0),
+    lessonCount,
     minutesLeft: estimate.minutes,
     rough: estimate.rough,
   };

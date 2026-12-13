@@ -300,9 +300,18 @@ export function pathDefault(context: PathContext): MissionFuture {
   const lessons = path.sections.flatMap((section) => section.lessons);
   const scope = [...new Set(lessons.flatMap((lesson) => lesson.nodes))];
   const progress = progressDefault(graph, projection, scope);
+  // The only section of an ordinary Mission is its goal, not a placement before later work.
+  const first = path.sections[0];
+  const zeroBased =
+    path.sections.length > 1 &&
+    first?.lessons.every(
+      ({ numbered, nodes }) =>
+        !numbered || nodes.includes(first.milestone) || nodes.every((id) => progress[id]?.claimed),
+    );
   return {
     ...path,
     ...validity,
+    ...(zeroBased ? { zeroBased: true } : {}),
     future: lessons.filter((lesson) => !lesson.numbered || lesson.nodes.some((id) => progress[id]?.status === "open")),
   };
 }
