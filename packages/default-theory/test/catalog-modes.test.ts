@@ -1,8 +1,11 @@
 import { expect, test } from "bun:test";
+import type { SessionMode } from "@mmon-co/ncept-core/theory";
 import {
   CATALOG_MODE_METADATA_KEYS,
   CATALOG_MODE_TOOLS,
+  catalogRootNames,
   catalogToolsForMode,
+  modes,
   resolveDefaultCatalogProgram,
   skillsForMode,
 } from "@mmon-co/ncept-default-theory";
@@ -15,6 +18,13 @@ test("Lesson mounts Chart's tools and Skill, with a completion-only direct metad
   expect(skillsForMode("lesson").map(({ name }) => name)).toEqual(
     expect.arrayContaining(["chart", "material", "records"]),
   );
+});
+
+test("each default Session mode declares only core tools that it mounts", () => {
+  const declarations: Readonly<Record<string, Pick<SessionMode, "title" | "coreTools">>> = modes;
+  for (const [mode, { coreTools }] of Object.entries(declarations)) {
+    if (coreTools !== undefined) expect(catalogRootNames(mode)).toEqual(expect.arrayContaining([...coreTools]));
+  }
 });
 
 const field = (value: unknown, key: string): unknown =>
