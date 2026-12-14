@@ -90,6 +90,8 @@ export interface LessonActivity {
   readonly kind: "lesson";
   /** Nodes touched by the Session's Records, including its related Material surfaces. */
   readonly nodes: readonly NodeId[];
+  /** Stop identities (lessonStopId) served on the Session's selected branch. */
+  readonly satStops: readonly string[];
   /** Related Material surfaces owned by the same Session. */
   readonly relatedSurfaces?: readonly string[];
 }
