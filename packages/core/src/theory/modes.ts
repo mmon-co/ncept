@@ -66,6 +66,12 @@ export type SessionMode<S = unknown> = Readonly<{
   noteTemplates?: readonly MessageDescriptor[];
   entry: Readonly<{ required: boolean; kinds: readonly ModeEntry["kind"][] }>;
   capabilities: readonly HostCapability[];
+  /**
+   * Root tool names mounted on every step of this mode. The host lists the mode's other tools by
+   * name and one-line description, and the tutor loads them for the rest of the Session on demand.
+   * Absent mounts the whole catalog.
+   */
+  coreTools?: readonly string[];
   graphDraftBatch?: GraphDraftBatch;
   /** Authoring keys this mode may edit without a graph proposal. */
   metadataKeys?: readonly string[];
