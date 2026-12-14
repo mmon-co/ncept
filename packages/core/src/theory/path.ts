@@ -102,7 +102,7 @@ export function readMissionPath(path: MissionPath, theory: PathTheory, context: 
           ...lesson,
           number,
           cleared: done,
-          ...(done ? { origin: sat.size > 0 && sat.has(lessonStopId(lesson.nodes)) ? "lesson" : "credited" } : {}),
+          ...(done ? { origin: sat.has(lessonStopId(lesson.nodes)) ? "lesson" : "credited" } : {}),
           minutes: estimateScope([lesson]).minutes,
         };
       }),
