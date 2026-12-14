@@ -346,6 +346,8 @@ function catalogCapabilities(mode: keyof typeof CATALOG_MODE_TOOLS): readonly Ho
 export const modes = {
   empty: {
     title: CATALOG_MODE_TITLES.empty,
+    description:
+      "Answer a specific question, explain a concept, or have an ordinary conversation without making a learning plan.",
     frontTab: "map",
     entry: { required: false, kinds: [] },
     capabilities: catalogCapabilities("empty"),
@@ -357,6 +359,7 @@ export const modes = {
   },
   charting: {
     title: CATALOG_MODE_TITLES.charting,
+    description: "Work out what to learn and make a guided plan for a subject, curriculum, or longer-term goal.",
     frontTab: "map",
     noteTemplates: [
       { id: "default.charting.note.known", defaultMessage: "I already know this." },
