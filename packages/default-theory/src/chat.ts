@@ -165,7 +165,7 @@ export function documentListing(ctx: ChatContext<DefaultState>) {
   return { documents, candidates: recommendableAffordances(ctx, documents) };
 }
 
-function chatSkills(mode: string | undefined) {
+export function chatSkills(mode: string | undefined) {
   return skillsForMode(mode).map((meta) => ({
     ...meta,
     resources: skillResources(meta.name),
