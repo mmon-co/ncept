@@ -4,6 +4,7 @@ import {
   readMissionPath,
   lessonHere,
   lessonPosition,
+  lessonStopId,
   type LessonActivity,
   type NodeId,
   setActive,
@@ -137,8 +138,17 @@ test.each([
       startedAt: "2026-11-06T00:00:00.000Z",
       activeMs: 60_000,
       nodes: ["node-placement"],
+      satStops: [lessonStopId(["node-placement"])],
     };
-    for (const activities of [[], [activity]]) {
+    for (const { activities, origin } of [
+      { activities: [], origin: "credited" },
+      { activities: [{ ...activity, satStops: [] }], origin: "credited" },
+      {
+        activities: [{ ...activity, satStops: [lessonStopId(["node-placement", "node-practice"])] }],
+        origin: "credited",
+      },
+      { activities: [activity], origin: "lesson" },
+    ] as const) {
       const reading = readMissionPath(path, theory, { graph, projection, observations: [], activities });
       expect(reading.sections.map(({ number }) => number)).toEqual(zeroBased ? [0, 1] : [1, 2]);
       expect(reading.sections.flatMap(({ lessons }) => lessons.map(({ number }) => number))).toEqual([...numbers]);
@@ -150,7 +160,7 @@ test.each([
       const previous = lessonPosition(reading, here.lesson.number).previousCleared;
       expect(previous?.number).toBe(numbers.at(-3));
       expect(previous?.nodes).toEqual(["node-placement"]);
-      expect(previous?.origin).toBe(activities.length ? "lesson" : "credited");
+      expect(previous?.origin).toBe(origin);
     }
   },
 );
