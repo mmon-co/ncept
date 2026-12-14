@@ -16,7 +16,12 @@ import {
 import type { Program } from "@mmon-co/ncept-core/observations";
 import type { ChatContext, ChatSetup } from "@mmon-co/ncept-core/theory";
 import type { HostCapability, SessionMode } from "@mmon-co/ncept-core/theory";
-import { CATALOG_MODE_TOOLS, CATALOG_MODE_TITLES, CATALOG_MODE_METADATA_KEYS } from "./catalog-contract.js";
+import {
+  CATALOG_MODE_TOOLS,
+  CATALOG_MODE_CORE_TOOLS,
+  CATALOG_MODE_TITLES,
+  CATALOG_MODE_METADATA_KEYS,
+} from "./catalog-contract.js";
 import { isDefaultObservation, isMemory, memoryDefault, type DefaultState } from "./state.js";
 import { skillBody, skillResources, skillsForMode, tutorSystemPrompt } from "./skills.js";
 import { catalogToolsForMode } from "./catalog.js";
@@ -369,6 +374,7 @@ export const modes = {
     ],
     entry: { required: false, kinds: ["goal", "mission", "target", "checkpoint"] },
     capabilities: catalogCapabilities("charting"),
+    coreTools: CATALOG_MODE_CORE_TOOLS.charting,
     graphDraftBatch,
     switches: [{ mode: "lesson", then: "next", carry: { kind: "brief" } }],
     setup: (ctx) => setup(ctx, "charting"),
@@ -387,6 +393,7 @@ export const modes = {
     frontTab: "document",
     entry: { required: true, kinds: ["mission", "target"] },
     capabilities: catalogCapabilities("lesson"),
+    coreTools: CATALOG_MODE_CORE_TOOLS.lesson,
     graphDraftBatch,
     metadataKeys: CATALOG_MODE_METADATA_KEYS.lesson,
     switches: [

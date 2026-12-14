@@ -190,6 +190,22 @@ export const CATALOG_MODE_TOOLS = {
   ],
 } as const;
 
+/** Chat and Author had too few measured turns to narrow their catalogs. */
+export const CATALOG_MODE_CORE_TOOLS = {
+  charting: [
+    "query",
+    "skill",
+    "edit_graph_draft",
+    "propose_graph_draft",
+    "propose_mission",
+    "propose_mission_revision",
+    "propose_mode",
+  ],
+  lesson: ["material", "edit_metadata", "evaluation", "propose_mode"],
+} as const satisfies {
+  [Mode in keyof typeof CATALOG_MODE_TOOLS]?: readonly (typeof CATALOG_MODE_TOOLS)[Mode][number][];
+};
+
 export function catalogRootNames(mode: string | undefined): readonly string[] | undefined {
   return Object.entries(CATALOG_MODE_TOOLS).find(([name]) => name === mode)?.[1];
 }
