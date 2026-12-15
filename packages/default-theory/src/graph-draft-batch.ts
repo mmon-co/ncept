@@ -81,7 +81,11 @@ const properties = {
   tags: array(
     record(
       {
-        name: { ...string, description: "A lesson:<name> group or strand." },
+        name: {
+          ...string,
+          description:
+            "A strand or a lesson:<name> group. The Lesson name is shown to the learner: use a readable title, e.g. lesson:Run your first Go program, not a slug or Node ID.",
+        },
         nodes: array(nodeId),
         edges: array(edgeId),
         priority,
