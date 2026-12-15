@@ -238,6 +238,7 @@ function* assess(
   const attempted = probability(probabilities.attempted);
   const dontKnow = probability(probabilities.dontKnow);
   const results: Verdict["results"][number][] = [];
+  const observations = [];
   for (const check of checks) {
     const graded = check.criteria.map((criterion, i) => ({
       criterion,
@@ -262,14 +263,16 @@ function* assess(
           ...(watch === undefined ? {} : { watch }),
         },
       };
-      record = yield* write({
+      const observation = {
         at: ctx.now,
         about: ctx.about,
         nodes: [check.node],
         surface: ctx.surface,
         ...(watch === undefined ? {} : { cites: [watch] }),
         payload,
-      });
+      };
+      record = yield* write(observation);
+      observations.push({ ...observation, id: record });
     }
     results.push({ node: check.node, criteria: graded, ...(record === undefined ? {} : { record }) });
   }
@@ -289,7 +292,8 @@ function* assess(
     cites: results.flatMap(({ record }) => (record === undefined ? [] : [record])),
     payload,
   });
-  return { verdict: { id, ...payload }, alreadyRecorded: true };
+  // On return the verdict has already been recorded for the tutor; this flag does not mean a retry.
+  return { verdict: { id, ...payload }, observations, alreadyRecorded: true };
 }
 
 /** Called before a web tutor turn; only host-proven learner replies are passed here. */
@@ -453,7 +457,7 @@ export const evaluationTools: readonly Tool<unknown, unknown, DefaultState>[] = 
         cites: [of],
         payload: { kind: "retraction", of },
       });
-      const id = yield* write({
+      const observation = {
         at: original.at,
         surface: original.surface,
         about: original.about,
@@ -462,11 +466,19 @@ export const evaluationTools: readonly Tool<unknown, unknown, DefaultState>[] = 
         payload: {
           ...original.payload,
           outcome: input.outcome,
-          grader: "tutor",
+          grader: "tutor" as const,
           evaluation: { ...original.payload.evaluation, override: { of, reason } },
         },
-      });
-      return { record: id, retracted: of, outcome: input.outcome, reason, alreadyRecorded: true };
+      };
+      const id = yield* write(observation);
+      return {
+        observation: { ...observation, nodes: [original.payload.node.node], id },
+        record: id,
+        retracted: of,
+        outcome: input.outcome,
+        reason,
+        alreadyRecorded: true,
+      };
     },
   },
 ];
