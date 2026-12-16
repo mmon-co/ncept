@@ -611,6 +611,7 @@ const recordDemonstration = {
       (task !== undefined || !pose.payload.specification.rubric.some((entry) => entry.node === node))
     )
       throw new Error("Use the cited check's task and a Node in its rubric");
+    if (pose === undefined && task === undefined) throw new Error("Cite the posed check, or supply the practice task");
     const payload = {
       ...input,
       kind: "demonstration",
