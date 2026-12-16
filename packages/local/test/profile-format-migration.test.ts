@@ -110,7 +110,7 @@ test("the last Session edit still undoes after moving a monolithic ~1.3 Profile 
     if (!undo) throw new Error("Missing undo");
     expect((await undo.run({})).content).toMatchObject({ status: "restored" });
     const restored = await host.profile.read();
-    expect(restored.manifest.theory.range).toBe("~1.4");
+    expect(restored.manifest.theory.range).toBe("~1.5");
     expect(restored.personal.metadata.properties["pedagogy:review"]).toEqual({ kind: "never" });
   } finally {
     await rm(dir, { recursive: true, force: true });

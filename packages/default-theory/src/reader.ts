@@ -24,4 +24,4 @@ export const defaultReadingTheory = {
 } satisfies Partial<Omit<typeof implementation, "version">> & { version: string };
 
 /** The range a new Profile accepts: the default Theory's current minor, which a patch deploy keeps. */
-export const DEFAULT_THEORY_REQUIREMENT = { theory: defaultReadingTheory.id, range: "~1.4" } as const;
+export const DEFAULT_THEORY_REQUIREMENT = { theory: defaultReadingTheory.id, range: "~1.5" } as const;

@@ -43,13 +43,23 @@ function tool(setup: HostChatSetup, name: string) {
   if (!found) throw new Error("Missing " + name);
   return found;
 }
-async function demonstrate(setup: HostChatSetup) {
+async function poseAddition(setup: HostChatSetup): Promise<string> {
+  const pose = await tool(setup, "evaluation_watch").run({
+    task: "What is 2 + 3?",
+    rubric: [{ node: "node-addition", criteria: ["5"] }],
+    unaided: true,
+    grader: "tutor",
+  });
+  const check = pose.content && Object.getOwnPropertyDescriptor(pose.content, "check")?.value;
+  if (typeof check !== "string") throw new Error("Missing pose id");
+  return check;
+}
+async function demonstrate(setup: HostChatSetup, check: string) {
   return tool(setup, "record_demonstration").run({
     node: "node-addition",
     outcome: "success",
-    unaided: true,
+    check,
     grader: "tutor",
-    task: "What is 2 + 3?",
     response: "5",
   });
 }
@@ -100,7 +110,8 @@ test("a goal switches to a Lesson, records a demonstration, and the next Session
     section: { number: 1, of: 1, name: "Add integers" },
     arc: [{ node: "node-addition", cleared: false, current: true }],
   });
-  await demonstrate(setup);
+  const check = await poseAddition(setup);
+  setSystemTime(new Date("2026-11-07T12:00:01Z"));
   await host.profile.writeSession(
     lesson.surface,
     {
@@ -126,13 +137,14 @@ test("a goal switches to a Lesson, records a demonstration, and the next Session
           type: "message",
           id: "answer",
           parentId: "task",
-          timestamp: "2026-11-07T12:00:00Z",
+          timestamp: "2026-11-07T12:00:01Z",
           message: { role: "user", content: "5", timestamp: Date.now() },
         },
       ],
     },
     { trusted: true },
   );
+  await demonstrate(setup, check);
   await host.sessions.close(lesson);
   const reopened = await openHost({
     profileDir: dir,
@@ -256,7 +268,26 @@ test("a missed learner-day fires day.ended once across host restarts", async () 
   const { host, dir } = await seeded(true, model);
   await host.config.update({ ...(await host.config.read()), timezone: "UTC" });
   const session = await host.sessions.open({ mode: "lesson", entry: { kind: "target", node: "node-addition" } });
-  await demonstrate(await host.sessions.turn(session, {}));
+  const setup = await host.sessions.turn(session, {});
+  const check = await poseAddition(setup);
+  setSystemTime(new Date("2026-11-07T12:00:01Z"));
+  await host.profile.writeSession(
+    session.surface,
+    {
+      header: { type: "session", version: 3, id: session.id, timestamp: "2026-11-07T12:00:00Z", cwd: dir },
+      entries: [
+        {
+          type: "message",
+          id: "answer",
+          parentId: null,
+          timestamp: "2026-11-07T12:00:01Z",
+          message: { role: "user", content: "5", timestamp: Date.now() },
+        },
+      ],
+    },
+    { trusted: true },
+  );
+  await demonstrate(setup, check);
   await host.sessions.close(session);
   setSystemTime(new Date("2026-11-08T12:00:00Z"));
   const options = { profileDir: dir, theories: [defaultTheory], model, confirm: async () => true };

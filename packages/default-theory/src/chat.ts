@@ -291,7 +291,7 @@ function* setup(
   return {
     prompt,
     context: [
-      ...evaluationContext(ctx),
+      ...(yield* evaluationContext(ctx)),
       tutorOpening(ctx),
       offered.length
         ? `Application help already offered in this Session (once-only asides):\n${JSON.stringify(offered)}\nKeep subsequent replies on the learner's task unless they ask for more application help.`

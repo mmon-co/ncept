@@ -176,7 +176,7 @@ export class Runtime<S> {
     const bundle = await extractSparseClosure(ref, store);
     return { bundle, graph: await resolveSparseBundle(bundle) };
   }
-  observations(profile: ValidatedProfile, now: string): readonly Observation[] {
+  observations(profile: ValidatedProfile, now: string, includeSuperseded = false): readonly Observation[] {
     const standing = new Map<string, "selected" | "abandoned">();
     for (const entry of profile.log) {
       const receipt = localPayload(entry, "local.acceptance");
@@ -190,25 +190,23 @@ export class Runtime<S> {
       for (const id of receipt.observations)
         if (typeof id === "string") standing.set(id, selected ? "selected" : "abandoned");
     }
-    return effectiveObservations(
-      profile.log.filter(isObservation).map((observation) => ({
-        ...observation,
-        standing: standing.get(observation.id) ?? "unscoped",
-        learnerDay: learnerDayAt(observation.at, this.timezone),
-        ...(object(observation.payload) && object(observation.payload.material)
-          ? {
-              materialPresent: profile.graph.materials.some(
-                (material) =>
-                  object(observation.payload) &&
-                  object(observation.payload.material) &&
-                  material.id === observation.payload.material.id &&
-                  material.playground === observation.payload.material.playground,
-              ),
-            }
-          : {}),
-      })),
-      now,
-    );
+    const observations = profile.log.filter(isObservation).map((observation): Observation => ({
+      ...observation,
+      standing: standing.get(observation.id) ?? "unscoped",
+      learnerDay: learnerDayAt(observation.at, this.timezone),
+      ...(object(observation.payload) && object(observation.payload.material)
+        ? {
+            materialPresent: profile.graph.materials.some(
+              (material) =>
+                object(observation.payload) &&
+                object(observation.payload.material) &&
+                material.id === observation.payload.material.id &&
+                material.playground === observation.payload.material.playground,
+            ),
+          }
+        : {}),
+    }));
+    return includeSuperseded ? observations : effectiveObservations(observations, now);
   }
   async prepare<T>(
     program: Program<T>,
@@ -292,9 +290,13 @@ export class Runtime<S> {
             sent = { patch: patch.graph.terminal, graph: patch.graph };
             break;
           }
-          case "observations":
-            sent = [...view.observations, ...pending].filter((observation) => matches(observation, select));
+          case "observations": {
+            const accepted = select.includeSuperseded
+              ? this.observations(view.profile, view.now, true)
+              : view.observations;
+            sent = [...accepted, ...pending].filter((observation) => matches(observation, select));
             break;
+          }
           case "transcript":
             sent = transcript(view.profile, select.surface, select.span);
             break;
@@ -337,15 +339,17 @@ export class Runtime<S> {
   }
   async context(session: LocalSession, view?: Awaited<ReturnType<Runtime<S>["snapshot"]>>): Promise<ChatContext<S>> {
     view ??= await this.snapshot();
+    const turns = transcript(view.profile, session.surface).turns;
     return {
       ...view,
       surface: session.surface,
       mode: session.mode,
       about: session.about,
       ...(session.entry === undefined ? {} : { entry: session.entry }),
-      tutorMessages: transcript(view.profile, session.surface)
-        .turns.filter(({ speaker }) => speaker.kind === "tutor")
-        .map(({ text }) => text),
+      tutorMessages: turns.filter(({ speaker }) => speaker.kind === "tutor").map(({ text }) => text),
+      learnerMessages: turns.flatMap(({ speaker, id, at }) =>
+        speaker.kind === "learner" ? [{ id, at: Date.parse(at) }] : [],
+      ),
       sessionObservations: view.observations
         .filter(({ surface, by }) => surface === session.surface && by !== "platform")
         .map(({ id }) => id),

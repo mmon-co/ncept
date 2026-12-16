@@ -231,6 +231,8 @@ export type ChatContext<S> = Context<S> &
     unscopedNodes?: readonly NodeId[];
     /** Tutor text on the current conversation branch, before this turn; not recorded evidence. */
     tutorMessages?: readonly string[];
+    /** Selected learner messages in conversation order, with host timestamps, for check binding. */
+    learnerMessages?: readonly { readonly id: string; readonly at: number }[];
     /** Present for a tutor-led opening, before any speech in this Session. */
     opening?: Readonly<{ latestLearnerMessage?: string }>;
     /** Evidence accepted in this Session, including its Material surfaces. */

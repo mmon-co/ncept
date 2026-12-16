@@ -183,6 +183,7 @@ function storedOutput() {
     surface: "surface-fixture" as const,
     mode: "lesson",
     about: nodes,
+    learnerMessages: [{ id: "answer", at: Date.parse(now) - 1 }],
   });
   const emit = (event: PlatformEvent) => run(defaultTheory.event(event, context()));
   function record(kind: string, input: Record<string, unknown>) {
@@ -194,13 +195,23 @@ function storedOutput() {
     node: "node-base",
     explanation: "Here is a worked explanation of the base capability, with an example.",
   });
+  const watch = resolveDefaultCatalogProgram("evaluation", {
+    op: "watch",
+    input: {
+      task: "Explain the detail",
+      rubric: [{ node: "node-detail", criteria: ["Explains the detail"] }],
+      unaided: true,
+      grader: "tutor",
+    },
+  });
+  run(watch.tool.run(watch.input, { ...context(), now: new Date(Date.parse(now) - 2).toISOString() }));
+  const check = log.at(-1)?.id;
   for (const outcome of ["success", "failure", "success"] as const)
     record("demonstration", {
       node: "node-detail",
       outcome,
-      unaided: true,
+      check,
       grader: "tutor",
-      task: "Explain the detail",
       response: outcome === "success" ? "An explanation" : "I cannot explain it",
     });
   record("retrieval-opener", {
