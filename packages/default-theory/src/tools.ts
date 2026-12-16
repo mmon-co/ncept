@@ -21,7 +21,7 @@ import { readMissionPath } from "@mmon-co/ncept-core/theory/path";
 import { pathDefault } from "./path.js";
 import { event, refinePendingHomes } from "./event.js";
 import { isAttemptOutcome } from "./outcomes.js";
-import { learnerAttempt, posedTask } from "./evaluation.js";
+import { checkProperty, checkReceipt, citedPose, learnerAttempt, messageProperty } from "./evaluation.js";
 import {
   activeDefaultRecords,
   electedObservations,
@@ -577,35 +577,68 @@ export const defaultInstrumentTools = [
 const recordDemonstration = {
   name: "record_demonstration" as const,
   description:
-    "Record one attempted posed conversational or real-world check with verbatim task and response. Use record_retrieval_opener for lesson-opening retrieval and record_material_attempt for Material items; never infer prerequisite failures. Load the records Skill for grading rules.",
+    "Record the learner's verbatim answer to a previously posed conversational or real-world check, citing its check id. Without a check id, supply the verbatim practice task; this records practice only. Use record_retrieval_opener for lesson-opening retrieval and record_material_attempt for Material items; never infer prerequisite failures. Load the records Skill for grading rules.",
   schema: schema(
     {
       node: nodeProperty,
       outcome: { enum: ["success", "failure", "dont-know"] },
-      unaided: { type: "boolean" },
+      check: checkProperty,
+      message: messageProperty,
       grader: { enum: ["mechanical", "tutor", "learner"] },
-      task: posedTask,
+      task: { type: "string", minLength: 1, description: "Verbatim practice task, only when no check is cited." },
       response: learnerAttempt,
     },
-    ["node", "outcome", "unaided", "grader"],
+    ["node", "outcome", "grader", "response"],
   ),
   *run(raw, ctx) {
-    const input = args(
+    const {
+      check,
+      message,
+      node: rawNode,
+      task,
+      ...input
+    } = args(
       raw,
-      ["node", "outcome", "unaided", "grader", "task", "response"],
-      ["node", "outcome", "unaided", "grader"],
+      ["node", "outcome", "check", "message", "grader", "task", "response"],
+      ["node", "outcome", "grader", "response"],
     );
-    const node = nodeId(input.node);
+    const node = nodeId(rawNode);
     nodesInScope(ctx, [node]);
-    const payload = { ...input, kind: "demonstration", node: { node, provenance: ctx.graph.terminal } };
+    if (message !== undefined && typeof message !== "string") throw new Error("Expected a learner message id");
+    const pose = check === undefined ? undefined : yield* citedPose(ctx, check, message);
+    if (
+      pose !== undefined &&
+      (task !== undefined || !pose.payload.specification.rubric.some((entry) => entry.node === node))
+    )
+      throw new Error("Use the cited check's task and a Node in its rubric");
+    const payload = {
+      ...input,
+      kind: "demonstration",
+      node: { node, provenance: ctx.graph.terminal },
+      task: pose?.payload.specification.task ?? task,
+      unaided: pose?.payload.specification.unaided ?? false,
+      ...(pose === undefined ? { recording: "practice" } : { check: pose.id }),
+    };
     if (!isDemonstration(payload)) throw new Error("Invalid demonstration");
-    const observation = { at: ctx.now, about: [...ctx.about], nodes: [node], surface: ctx.surface, payload };
+    const observation = {
+      at: ctx.now,
+      about: [...ctx.about],
+      nodes: [node],
+      surface: ctx.surface,
+      ...(pose === undefined ? {} : { cites: [pose.id] }),
+      payload,
+    };
     const id = yield* write(observation);
     const lesson =
       ctx.mode === "lesson" && ctx.lesson !== undefined
         ? lessonCompletion({ ...ctx, state: stateDefault(ctx.graph, yield* read.observations({}), ctx.now) })
         : undefined;
-    return { observation: { ...observation, id }, citations: [id], ...(lesson === undefined ? {} : { lesson }) };
+    return {
+      ...checkReceipt(pose?.id),
+      observation: { ...observation, id },
+      citations: [id],
+      ...(lesson === undefined ? {} : { lesson }),
+    };
   },
 } satisfies DefaultTool;
 

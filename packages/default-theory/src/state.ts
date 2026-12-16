@@ -38,7 +38,7 @@ import {
 } from "@mmon-co/ncept-core/observations";
 
 export const DEFAULT_THEORY_ID = "default";
-export const DEFAULT_THEORY_REF = { theory: DEFAULT_THEORY_ID, version: "1.4.0" } as const;
+export const DEFAULT_THEORY_REF = { theory: DEFAULT_THEORY_ID, version: "1.5.0" } as const;
 export interface NodeRef {
   readonly node: NodeId;
   readonly provenance: ExactPatchRef;
@@ -68,17 +68,16 @@ export interface Demonstration {
   readonly grader: "mechanical" | "tutor" | "learner" | "decision";
   readonly task: string;
   readonly response: string;
+  readonly check?: ObservationId;
   readonly evaluation?:
     | {
         readonly grader: import("@mmon-co/ncept-core/observations").Grader;
         readonly criteria: readonly { readonly criterion: string; readonly probability: number }[];
         readonly message?: string;
-        readonly watch?: ObservationId;
         readonly override?: { readonly of: ObservationId; readonly reason: string };
       }
     | { readonly override: { readonly of: ObservationId; readonly reason: string } };
-  /** Set only by the explicit lesson-opening retrieval recording tool. */
-  readonly recording?: "retrieval-opener";
+  readonly recording?: "retrieval-opener" | "practice";
 }
 /** Diagnosed regression affects retention, never the acquisition window. */
 export interface Lapse {
@@ -262,7 +261,8 @@ export function isDemonstration(value: unknown): value is Demonstration {
       value.grader === "decision") &&
     typeof value.task === "string" &&
     typeof value.response === "string" &&
-    (value.recording === undefined || value.recording === "retrieval-opener")
+    (value.check === undefined || isObservationId(value.check)) &&
+    (value.recording === undefined || value.recording === "retrieval-opener" || value.recording === "practice")
   );
 }
 export function isLapse(value: unknown): value is Lapse {
@@ -630,7 +630,10 @@ export interface NodeState {
 /** The latest tentative competence report, newer than any actual failure. */
 function knowsClaim(records: readonly HomedRecord[]): Observation<Claim> | undefined {
   const latest = records.findLast((record): record is Observation<Claim> => record.payload.kind === "claim");
-  const failure = records.findLast(({ payload }) => payload.kind === "demonstration" && payload.outcome !== "success");
+  const failure = records.findLast(
+    ({ payload }) =>
+      payload.kind === "demonstration" && payload.recording !== "practice" && payload.outcome !== "success",
+  );
   return latest?.payload.stance === "knows" && (failure === undefined || Date.parse(latest.at) > Date.parse(failure.at))
     ? latest
     : undefined;
@@ -1289,6 +1292,7 @@ function initDefaultEvidence(graph: ResolvedGraph) {
     let history = prepared?.history ?? [];
     if (historyChanged) {
       const next: CompletionObservation[] = records
+        .filter(({ payload }) => payload.kind !== "demonstration" || payload.recording !== "practice")
         .map((observation) => ({
           observation,
           nodes: [...(current.get(observation.id) ?? [])].sort(

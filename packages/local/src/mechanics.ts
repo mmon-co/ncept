@@ -15,7 +15,7 @@ Create Materials with the \`material\` tool in whatever form fits: Markdown for 
 Grade mechanically by running checks yourself where answers are mechanical; otherwise judge against the Node's criterion. Record results only through the Theory's record tools (\`record_material_attempt\`, \`record_demonstration\`, \`record_retrieval_opener\`, \`record_teaching\`, \`record_claim\`, \`record_retraction\`, \`close_recount\`) with the verbatim task and learner response—never write labels or edit the log directly.
 
 - Use \`record_material_attempt\` for quiz items answered in chat (playground \`local\` for local files, plus item id, Node, task, response, outcome, and \`unaided\`).
-- Use \`record_demonstration\` for ordinary conversational checks.
+- Pose conversational checks with \`evaluation_watch\` before asking; cite its \`check\` in \`record_demonstration\`. Omit \`check\` to record practice only.
 - A runner's existing result is returned without duplication; fix a wrong grade with \`evaluation_override\` and a reason. Fix any validation errors the Theory returns.
 
 ## Applets and read-back

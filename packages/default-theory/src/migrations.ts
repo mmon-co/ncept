@@ -180,6 +180,36 @@ export const reviewScheduleMigration = {
   },
 } satisfies TheoryMigration;
 
+// Preserve historical evidence and its credit. Only move delegated verdicts' pose citations.
+function migrateCheck(payload: unknown): unknown {
+  if (!object(payload)) return payload;
+  if (payload.kind === "demonstration" && object(payload.evaluation) && typeof payload.evaluation.watch === "string") {
+    const { watch: check, ...evaluation } = payload.evaluation;
+    return { ...payload, evaluation, check };
+  }
+  if (payload.kind === "evaluation-verdict" && typeof payload.watch === "string") {
+    const { watch: check, ...verdict } = payload;
+    return { ...verdict, check };
+  }
+  return payload;
+}
+
+export const evaluationCheckMigration = {
+  from: "1.4",
+  to: "1.5",
+  migrate(profile) {
+    return {
+      ...profile,
+      log: profile.log.map((entry) =>
+        isObservation(entry) && entry.by !== "platform" && entry.by.theory === "default"
+          ? { ...entry, payload: migrateCheck(entry.payload) }
+          : entry,
+      ),
+    };
+  },
+  migratePayload: migrateCheck,
+} satisfies TheoryMigration & { migratePayload: typeof migrateCheck };
+
 export const migrations: readonly TheoryMigration[] = [
   recallToAttemptMigration,
   // FSRS-6 (ts-fsrs 5) replaces FSRS-5's curve: review tags and path ranks read retrievability,
@@ -188,4 +218,5 @@ export const migrations: readonly TheoryMigration[] = [
   // FSRS-7 (ts-fsrs 6) replaces FSRS-6's single trace with slow and fast traces; likewise derived only.
   { from: "1.2", to: "1.3" },
   reviewScheduleMigration,
+  evaluationCheckMigration,
 ];

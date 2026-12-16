@@ -33,11 +33,11 @@ interface Check {
   readonly node: NodeId;
   readonly criteria: readonly string[];
 }
-interface Specification {
+interface Specification<G = Grader | "tutor"> {
   readonly task: string;
   readonly rubric: readonly Check[];
   readonly unaided: boolean;
-  readonly grader: Grader;
+  readonly grader: G;
 }
 interface Watch {
   readonly kind: "evaluation-watch";
@@ -50,7 +50,7 @@ interface CriterionResult {
 interface Verdict {
   readonly kind: "evaluation-verdict";
   readonly message?: string;
-  readonly watch?: ObservationId;
+  readonly check?: ObservationId;
   readonly attempted: number;
   readonly dontKnow: number;
   readonly results: readonly {
@@ -71,14 +71,16 @@ function args(raw: unknown, allowed: readonly string[]): Record<string, unknown>
     throw new Error("Invalid evaluation arguments");
   return raw;
 }
-const specKeys = ["task", "rubric", "unaided", "grader"];
+const practiceKeys = ["task", "rubric", "grader"];
+const specKeys = [...practiceKeys, "unaided"];
 function specification(raw: Record<string, unknown>, ctx: Ctx): Specification {
   const grader = raw.grader;
   if (
     grader !== "decision" &&
+    grader !== "tutor" &&
     !(object(grader) && Object.keys(grader).length === 1 && typeof grader.model === "string")
   )
-    throw new Error("Grader must be decision or {model: provider/model}");
+    throw new Error("Grader must be tutor, decision or {model: provider/model}");
   if (typeof raw.unaided !== "boolean") throw new Error("Decide unaided when posing the check");
   if (!Array.isArray(raw.rubric) || raw.rubric.length === 0) throw new Error("Supply a per-Node rubric");
   const rubric = raw.rubric.map((entry): Check => {
@@ -98,7 +100,7 @@ function specification(raw: Record<string, unknown>, ctx: Ctx): Specification {
     task: text(raw.task),
     rubric,
     unaided: raw.unaided,
-    grader: grader === "decision" ? grader : { model: text(grader.model) },
+    grader: typeof grader === "string" ? grader : { model: text(grader.model) },
   };
 }
 function own(ctx: Ctx): readonly Observation[] {
@@ -112,30 +114,79 @@ export function evaluationControl(observation: Observation): Grader | null | und
   if (observation.payload.kind === "evaluation-stop") return null;
   if (observation.payload.kind === "evaluation-watch" && object(observation.payload.specification)) {
     const grader = observation.payload.specification.grader;
+    if (grader === "tutor") return null;
     if (grader === "decision") return grader;
     if (object(grader) && typeof grader.model === "string") return { model: grader.model };
   }
   return undefined;
 }
-export function evaluationWatch(ctx: Ctx): Observation<Watch> | undefined {
-  return own(ctx).findLast(
-    (observation): observation is Observation<Watch> =>
-      object(observation.payload) && observation.payload.kind === "evaluation-watch",
+function isPose(observation: Observation): observation is Observation<Watch> {
+  return (
+    isDefaultObservation(observation) && object(observation.payload) && observation.payload.kind === "evaluation-watch"
   );
 }
+export function evaluationWatch(ctx: Ctx): Observation<Watch> | undefined {
+  return own(ctx).findLast(isPose);
+}
+
+function precedesReply(pose: Observation<Watch>, ctx: Ctx, message?: string): boolean {
+  const reply =
+    message === undefined ? ctx.learnerMessages?.at(-1) : ctx.learnerMessages?.find(({ id }) => id === message);
+  return reply !== undefined && Date.parse(pose.at) < reply.at;
+}
+
+export function* citedPose(ctx: Ctx, check: unknown, message?: string): Program<Observation<Watch>> {
+  if (!isObservationId(check)) throw new Error("Expected the posed check's observation id");
+  // A stopped or replaced pose remains citable; an abandoned branch never is.
+  const pose = (yield* read.observations({ includeSuperseded: true })).find(
+    (row): row is Observation<Watch> => row.id === check && isPose(row),
+  );
+  if (pose === undefined || pose.standing === "abandoned") throw new Error("No selected pose for this check");
+  if (!precedesReply(pose, ctx, message))
+    throw new Error("Check must have been posed before the selected learner message");
+  return pose;
+}
+
+export function checkReceipt(check: ObservationId | undefined) {
+  return check === undefined ? { counted: false, reason: "Practice: no posed check cited" } : { counted: true, check };
+}
+function verdictReceipt(check: ObservationId | undefined, attempted: number) {
+  return check === undefined || attempted > 0.5 ? checkReceipt(check) : { counted: false, check, reason: "No attempt" };
+}
+
 function verdicts(ctx: Ctx): readonly Observation<Verdict>[] {
   return own(ctx).filter(
     (observation): observation is Observation<Verdict> =>
       object(observation.payload) && observation.payload.kind === "evaluation-verdict",
   );
 }
-export function evaluationContext(ctx: Ctx): string[] {
+export function* evaluationContext(ctx: Ctx): Program<string[]> {
   const watch = evaluationWatch(ctx);
   const latest = verdicts(ctx).slice(-5);
+  const earlier =
+    ctx.mode !== "lesson" || !ctx.state.observations.some((row) => evaluationControl(row) !== undefined)
+      ? []
+      : (yield* read.observations({ includeSuperseded: true }))
+          .filter(
+            (row): row is Observation<Watch> =>
+              isPose(row) &&
+              row.standing !== "abandoned" &&
+              row.id !== watch?.id &&
+              Date.parse(row.at) <= Date.parse(ctx.now) &&
+              (row.surface === ctx.surface ||
+                row.payload.specification.rubric.some(({ node }) => ctx.about.includes(node))),
+          )
+          .slice(-5);
   return [
     ...(watch === undefined
       ? []
-      : ["Active chat grader:\n" + JSON.stringify({ id: watch.id, ...watch.payload.specification })]),
+      : ["Active posed check:\n" + JSON.stringify({ check: watch.id, ...watch.payload.specification })]),
+    ...(earlier.length === 0
+      ? []
+      : [
+          "Earlier posed checks (cite only for an answer to that check):\n" +
+            JSON.stringify(earlier.map(({ id, payload }) => ({ check: id, ...payload.specification }))),
+        ]),
     ...(latest.length === 0
       ? []
       : [
@@ -188,14 +239,16 @@ export function assessmentCapabilities(graph: ResolvedGraph, nodes: readonly Nod
 
 function* assess(
   ctx: Ctx,
-  spec: Specification,
+  spec: Specification<Grader>,
   source: { response?: string; message?: string },
-  watch?: ObservationId,
+  pose?: Observation<Watch>,
 ): Program<unknown> {
   if (source.message !== undefined) {
-    // A message has one delegated verdict on this surface, even across watch replacement or a retry.
-    const existing = verdicts(ctx).find(({ payload }) => payload.message === source.message);
-    if (existing !== undefined) return { verdict: existing, alreadyRecorded: true };
+    const existing = verdicts(ctx).find(
+      ({ payload }) => payload.message === source.message && payload.check === pose?.id,
+    );
+    if (existing !== undefined)
+      return { ...verdictReceipt(pose?.id, existing.payload.attempted), verdict: existing, alreadyRecorded: true };
   }
   const criteria: Record<string, string> = {
     attempted:
@@ -228,7 +281,7 @@ function* assess(
       ),
     },
     criteria,
-    ...(source.message === undefined ? {} : { message: source.message }),
+    ...(source.response !== undefined || source.message === undefined ? {} : { message: source.message }),
   };
   const raw = yield request;
   if (!object(raw) || typeof raw.response !== "string" || !object(raw.probabilities))
@@ -260,15 +313,15 @@ function* assess(
           grader: spec.grader,
           criteria: graded,
           ...(source.message === undefined ? {} : { message: source.message }),
-          ...(watch === undefined ? {} : { watch }),
         },
+        ...(pose === undefined ? { recording: "practice" } : { check: pose.id }),
       };
       const observation = {
         at: ctx.now,
         about: ctx.about,
         nodes: [check.node],
         surface: ctx.surface,
-        ...(watch === undefined ? {} : { cites: [watch] }),
+        ...(pose === undefined ? {} : { cites: [pose.id] }),
         payload,
       };
       record = yield* write(observation);
@@ -282,7 +335,7 @@ function* assess(
     dontKnow,
     results,
     ...(source.message === undefined ? {} : { message: source.message }),
-    ...(watch === undefined ? {} : { watch }),
+    ...(pose === undefined ? {} : { check: pose.id }),
   };
   const id = yield* write({
     at: ctx.now,
@@ -293,28 +346,39 @@ function* assess(
     payload,
   });
   // On return the verdict has already been recorded for the tutor; this flag does not mean a retry.
-  return { verdict: { id, ...payload }, observations, alreadyRecorded: true };
+  return { ...verdictReceipt(pose?.id, attempted), verdict: { id, ...payload }, observations, alreadyRecorded: true };
 }
 
 /** Called before a web tutor turn; only host-proven learner replies are passed here. */
 export function* evaluateWatchedReply(ctx: Ctx, message: string): Program<unknown> {
   const watch = evaluationWatch(ctx);
-  if (watch === undefined) return null;
-  const spec = specification({ ...watch.payload.specification }, ctx);
-  return yield* assess(ctx, spec, { message }, watch.id);
+  if (watch === undefined || !precedesReply(watch, ctx, message)) return null;
+  const { grader, ...spec } = watch.payload.specification;
+  if (grader === "tutor") return null;
+  return yield* assess(ctx, { ...specification({ ...spec, grader }, ctx), grader }, { message }, watch);
 }
 
-export const posedTask = {
+const posedTask = {
   type: "string",
   description: "The check as posed, verbatim. A question the learner asks alongside the answer is separate.",
 };
 export const learnerAttempt = {
   type: "string",
-  description:
-    "The learner's own words answering this check. Leave out any separate question they ask in the same send.",
+  description: "The learner's own answer, verbatim. Leave out any separate question they ask in the same send.",
 };
 
-const specProperties = {
+export const checkProperty = {
+  type: "string",
+  pattern: "^obs-.+",
+  description: "Id returned when this check was posed, not a new pose for an answer already given.",
+};
+export const messageProperty = {
+  type: "string",
+  minLength: 1,
+  description: "Selected learner message id; omit when recording the latest learner reply as text.",
+};
+
+const practiceProperties = {
   task: { ...posedTask, minLength: 1 },
   rubric: {
     type: "array",
@@ -330,7 +394,6 @@ const specProperties = {
       },
     },
   },
-  unaided: { type: "boolean" },
   grader: {
     anyOf: [
       { const: "decision" },
@@ -347,8 +410,17 @@ export const evaluationTools: readonly Tool<unknown, unknown, DefaultState>[] = 
   {
     name: "evaluation_watch",
     description:
-      "Start or replace a chat grader. Pin the posed task, per-Node rubric and whether it is unaided; stop or replace it when the check or assistance changes. Materials record their own outcomes.",
-    schema: { type: "object", additionalProperties: false, properties: specProperties, required: specKeys },
+      "Pose a check before the learner attempts it. Pin the task, per-Node rubric and whether it is unaided. Use grader: tutor to grade by hand; other graders automatically watch chat replies. Materials record their own outcomes.",
+    schema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        ...practiceProperties,
+        unaided: { type: "boolean" },
+        grader: { anyOf: [{ const: "tutor" }, ...practiceProperties.grader.anyOf] },
+      },
+      required: specKeys,
+    },
     *run(raw, ctx) {
       const spec = specification(args(raw, specKeys), ctx);
       const previous = evaluationWatch(ctx);
@@ -359,12 +431,12 @@ export const evaluationTools: readonly Tool<unknown, unknown, DefaultState>[] = 
         ...(previous === undefined ? {} : { supersedes: previous.id }),
         payload: { kind: "evaluation-watch", specification: spec },
       });
-      return { watch: id, ...spec };
+      return { check: id, ...spec };
     },
   },
   {
     name: "evaluation_stop",
-    description: "Stop this chat's grader.",
+    description: "Stop watching replies for the current check. Its pose remains citable.",
     schema: { type: "object", additionalProperties: false, properties: {} },
     *run(raw, ctx) {
       args(raw, []);
@@ -383,36 +455,33 @@ export const evaluationTools: readonly Tool<unknown, unknown, DefaultState>[] = 
   {
     name: "evaluation_judge",
     description:
-      "Grade one posed check and record the verdict. Supply the answer excerpt as response for text, or a selected learner message identity for original media.",
+      "Delegate grading using a prior check's pinned specification. Without check, give task, rubric and grader to record practice only. Use response for the learner's answer excerpt, or message alone for original media.",
     schema: {
       type: "object",
       additionalProperties: false,
-      required: specKeys,
-      properties: { ...specProperties, response: learnerAttempt, message: { type: "string", minLength: 1 } },
-      oneOf: [
-        {
-          type: "object",
-          properties: { response: { type: "string" } },
-          required: ["response"],
-          additionalProperties: true,
-        },
-        {
-          type: "object",
-          properties: { message: { type: "string" } },
-          required: ["message"],
-          additionalProperties: true,
-        },
-      ],
+      properties: { ...practiceProperties, check: checkProperty, response: learnerAttempt, message: messageProperty },
     },
     *run(raw, ctx) {
-      const input = args(raw, [...specKeys, "response", "message"]);
-      if ((input.message === undefined) === (input.response === undefined))
-        throw new Error("Supply response or message");
-      if (input.response !== undefined && typeof input.response !== "string") throw new Error("Response must be text");
+      const input = args(raw, [...practiceKeys, "check", "response", "message"]);
+      const message = input.message === undefined ? undefined : text(input.message);
+      const pose = input.check === undefined ? undefined : yield* citedPose(ctx, input.check, message);
+      if (pose !== undefined && practiceKeys.some((key) => input[key] !== undefined))
+        throw new Error("A cited check supplies its own task, rubric and grader");
+      if (input.response === undefined && message === undefined) throw new Error("Supply response or message");
+      const spec = specification(
+        pose === undefined ? { ...input, unaided: false } : { ...pose.payload.specification },
+        ctx,
+      );
+      const grader = spec.grader;
+      if (grader === "tutor") throw new Error("Tutor-graded checks use record_demonstration");
       return yield* assess(
         ctx,
-        specification(input, ctx),
-        input.message === undefined ? { response: String(input.response) } : { message: text(input.message) },
+        { ...spec, grader },
+        {
+          ...(input.response === undefined ? {} : { response: text(input.response) }),
+          ...(message === undefined ? {} : { message }),
+        },
+        pose,
       );
     },
   },
