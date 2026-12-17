@@ -194,7 +194,7 @@ function migrateCheck(payload: unknown): unknown {
   return payload;
 }
 
-export const evaluationCheckMigration = {
+const evaluationCheckMigration = {
   from: "1.4",
   to: "1.5",
   migrate(profile) {
@@ -207,8 +207,7 @@ export const evaluationCheckMigration = {
       ),
     };
   },
-  migratePayload: migrateCheck,
-} satisfies TheoryMigration & { migratePayload: typeof migrateCheck };
+} satisfies TheoryMigration;
 
 export const migrations: readonly TheoryMigration[] = [
   recallToAttemptMigration,
