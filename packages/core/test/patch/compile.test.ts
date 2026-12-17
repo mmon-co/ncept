@@ -127,6 +127,49 @@ test("a proposed graph diff reports its target cone and suspicious fan-in", asyn
   });
 });
 
+test("a proposed graph diff refuses repeated prerequisites only on added Edges", async () => {
+  const third: SemanticOperation[] = [
+    { kind: "add-node", node: { id: "node-scalars" } },
+    {
+      kind: "add-metadata-set",
+      metadataSet: {
+        id: "metadata-scalars",
+        subjects: [{ kind: "node", id: "node-scalars" }],
+        properties: { "display:label": "Scalars" },
+      },
+    },
+  ];
+  const fresh = {
+    kind: "add-edge",
+    edge: { id: "edge-scalars-vectors", from: "node-scalars", to: "node-vectors" },
+  } as const;
+  const twin = {
+    kind: "add-edge",
+    edge: { id: "edge-spans-vectors-copy", from: "node-spans", to: "node-vectors" },
+  } as const;
+  const targets = ["node-vectors"] as const;
+
+  expect(
+    await compileDiff(
+      bundle,
+      [...third, fresh, { ...fresh, edge: { ...fresh.edge, id: "edge-scalars-vectors-copy" } }],
+      targets,
+    ).catch(String),
+  ).toContain("keep one Edge per prerequisite");
+  expect(await compileDiff(bundle, [twin], targets).catch(String)).toContain("repeats edge-spans-vectors");
+  expect((await compileDiff(bundle, [...third, fresh], targets)).report.cone.edges).toEqual([
+    "edge-scalars-vectors",
+    "edge-spans-vectors",
+  ]);
+
+  const legacy = candidateRevision(revision.ref.identity, {
+    ...revision,
+    delta: { operations: [...revision.delta.operations, twin] },
+  });
+  const { report } = await compileDiff({ terminal: legacy.ref, revisions: [legacy] }, third, targets);
+  expect(report.cone.edges).toEqual(["edge-spans-vectors", "edge-spans-vectors-copy"]);
+});
+
 test("an invalid proposed graph diff returns structural and target failures together", async () => {
   try {
     await compileDiff(
@@ -301,6 +344,43 @@ test("content source follows the effective display label after metadata edits", 
     label: "Vectors, revised",
     contentSource: contribution.ref,
   });
+});
+
+test("a Node's effective display:description projects beside its label", () => {
+  const described = (
+    identity: `patch-${string}`,
+    digit: string,
+    description: string,
+    bases: PatchRevision[],
+  ): PatchRevision => ({
+    ...revision,
+    ref: { ...revision.ref, identity, digest: `sha256:${digit.repeat(64)}` },
+    bases: bases.map((base) => base.ref),
+    delta: {
+      operations: [
+        {
+          kind: "add-metadata-set",
+          metadataSet: {
+            id: "metadata-vectors",
+            subjects: [{ kind: "node", id: "node-vectors" }],
+            properties: { "display:label": "Vectors", "display:description": description },
+          },
+        },
+      ],
+    },
+  });
+  const first = described("patch-describe", "d", "Arrows you can add and scale.", [revision]);
+  const revised = described("patch-describe-again", "e", "Lists of numbers you can add and scale.", [first, revision]);
+
+  const graph = compileGraph({
+    bundle: { terminal: revised.ref, revisions: [revised, first, revision] },
+    annotations: {},
+  });
+
+  expect(graph.nodes.find((node) => node.id === "node-vectors")?.description).toBe(
+    "Lists of numbers you can add and scale.",
+  );
+  expect(graph.nodes.find((node) => node.id === "node-spans")).not.toHaveProperty("description");
 });
 
 const templateRevision: PatchRevision = candidateRevision("patch-language-template", {

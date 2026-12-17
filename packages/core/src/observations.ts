@@ -89,6 +89,8 @@ export type ObjectContent =
   | { readonly kind: "bytes"; readonly base64: string };
 export type Revision = Readonly<{ patch: ExactPatchRef; graph: ResolvedGraph }>;
 export type ObservationSelector = {
+  /** Read historical facts as well as effective ones, retaining branch standing. */
+  readonly includeSuperseded?: true;
   readonly about?: readonly NodeId[];
   readonly nodes?: readonly NodeId[];
   readonly surface?: SurfaceId;

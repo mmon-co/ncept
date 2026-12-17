@@ -17,8 +17,8 @@ import {
   type Model,
   type TranscriptContext,
 } from "@earendil-works/pi-ai";
-import { composePatch, emptyPatch } from "@mmon-co/ncept-core";
-import { defaultTheory } from "@mmon-co/ncept-default-theory";
+import { composePatch, emptyPatch, isObservation } from "@mmon-co/ncept-core";
+import { defaultTheory, isDemonstration } from "@mmon-co/ncept-default-theory";
 import { openHost, openLearningReader, openProfile, type HostSession } from "@mmon-co/ncept-local";
 import { BEGIN_SESSION, type BeginSession } from "../src/events";
 import concept from "../src/extension";
@@ -109,10 +109,17 @@ const usage = {
   totalTokens: 0,
   cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 };
-const replies = ["What is 2 + 3?", "Right, 2 + 3 = 5.", "Let's try subtraction: what is 8 − 3?"];
+const replies = [
+  "What is 2 + 3?",
+  "That warm-up will not count.",
+  "Right, 2 + 3 = 5.",
+  "Let's try subtraction: what is 8 − 3?",
+];
 const demonstrations: { result: unknown; isError: boolean }[] = [];
 const prompts: { learnerTurn: number; lesson: unknown }[] = [];
 let learnerTurn = 0;
+let posed = false;
+let practised = false;
 let recorded = false;
 function stream(_model: Model<Api>, context: TranscriptContext) {
   const judge = getCurrentTools(context.messages).some(({ name }) => name === "reply");
@@ -121,8 +128,15 @@ function stream(_model: Model<Api>, context: TranscriptContext) {
     const current = prompt.split("Current Lesson progress (current theory reading):\n")[1]?.split("\n")[0];
     prompts.push({ learnerTurn, lesson: current ? JSON.parse(current).lesson : null });
   }
-  const record = !judge && learnerTurn === 1 && !recorded;
+  const pose = !judge && learnerTurn === 0 && !posed;
+  const practice = !judge && learnerTurn === 1 && !practised;
+  const record = !judge && learnerTurn === 2 && !recorded;
+  if (pose) posed = true;
+  if (practice) practised = true;
   if (record) recorded = true;
+  const check = JSON.parse(
+    /^Active posed check:\n(\{[^\n]+\})/m.exec(getCurrentSystemPrompt(context.messages))?.[1] ?? "{}",
+  ).check;
   const message: AssistantMessage = {
     role: "assistant",
     api: model.api,
@@ -130,26 +144,39 @@ function stream(_model: Model<Api>, context: TranscriptContext) {
     model: model.id,
     usage,
     timestamp: Date.now(),
-    stopReason: judge || record ? "toolUse" : "stop",
+    stopReason: judge || pose || practice || record ? "toolUse" : "stop",
     content: judge
       ? [{ type: "toolCall", id: "judgment", name: "reply", arguments: { value: { interpretations: [] } } }]
-      : record
+      : pose
         ? [
             {
               type: "toolCall",
-              id: "addition-answer",
-              name: "record_demonstration",
+              id: "addition-pose",
+              name: "evaluation_watch",
               arguments: {
-                node: "node-addition",
-                outcome: "success",
+                task: "What is 2 + 3?",
+                rubric: [{ node: "node-addition", criteria: ["5"] }],
                 unaided: true,
                 grader: "tutor",
-                task: "What is 2 + 3?",
-                response: "5",
               },
             },
           ]
-        : [{ type: "text", text: replies[learnerTurn] ?? "Continue." }],
+        : record || practice
+          ? [
+              {
+                type: "toolCall",
+                id: practice ? "addition-practice" : "addition-answer",
+                name: "record_demonstration",
+                arguments: {
+                  node: "node-addition",
+                  outcome: "success",
+                  grader: "tutor",
+                  ...(practice ? { task: "Rehearse adding 2 and 3." } : { check }),
+                  response: "5",
+                },
+              },
+            ]
+          : [{ type: "text", text: replies[learnerTurn] ?? "Continue." }],
   };
   const events = createAssistantMessageEventStream();
   events.push({ type: "done", reason: message.stopReason === "toolUse" ? "toolUse" : "stop", message });
@@ -209,7 +236,12 @@ try {
     if (event.type === "tool_execution_end" && event.toolName === "record_demonstration")
       demonstrations.push({ result: event.result, isError: event.isError });
   });
-  const messages = ["Let's start.", "5", "What should we work on next?"];
+  const messages = [
+    "Let's start.",
+    "I rehearsed and got 5. Please don't count that.",
+    "My answer to the check is 5.",
+    "What should we work on next?",
+  ];
   for (const [index, message] of messages.entries()) {
     learnerTurn = index;
     await session.prompt(message);
@@ -230,6 +262,19 @@ try {
   await writeFile(join(root, "encounter.json"), JSON.stringify(result, null, 2) + "\n");
   console.log(JSON.stringify(result, null, 2));
   if (errors.length) throw new Error(errors.join("\n"));
+  const attempts = (await profile.read()).log
+    .filter(isObservation)
+    .map(({ payload }) => payload)
+    .filter(isDemonstration);
+  const [practice, check] = attempts;
+  if (
+    attempts.length !== 2 ||
+    practice?.recording !== "practice" ||
+    practice.unaided ||
+    !check?.check ||
+    !check.unaided
+  )
+    throw new Error("First use must retain an uncounted rehearsal and a cited unaided check");
 } finally {
   session.dispose();
 }

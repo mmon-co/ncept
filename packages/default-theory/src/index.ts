@@ -1,14 +1,10 @@
 import { implementation } from "./implementation.js";
+import { defaultReadingTheory } from "./reader.js";
 
-import { theoryContent } from "./release.js";
+export * from "./reader.js";
 
 /** Build metadata identifies the Theory's source and dependencies; semver ranges ignore it. */
-export const defaultTheory = {
-  ...implementation,
-  version: `${implementation.version}+${theoryContent}`,
-};
-/** The range a new Profile accepts: the default Theory's current minor, which a patch deploy keeps. */
-export const DEFAULT_THEORY_REQUIREMENT = { theory: defaultTheory.id, range: "~1.4" } as const;
+export const defaultTheory = { ...implementation, version: defaultReadingTheory.version };
 export * from "./path.js";
 export * from "./reading.js";
 export * from "./timing.js";
@@ -19,7 +15,7 @@ export * from "./state.js";
 export * from "./completion.js";
 export * from "./tags.js";
 export * from "./outcomes.js";
-export { recallToAttemptMigration, reviewScheduleMigration } from "./migrations.js";
+export { evaluationCheckMigration, recallToAttemptMigration, reviewScheduleMigration } from "./migrations.js";
 export * from "./roleplay.js";
 export * from "./chat.js";
 export * from "./opening.js";

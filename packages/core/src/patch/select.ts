@@ -573,6 +573,12 @@ export function takeBase(
   );
 }
 
+/** The Node IDs in graph order, without projecting the selected Materials or metadata. */
+export function selectNodeIds(graph: ResolvedGraph, query: GraphQuery, tags?: TagIndex): NodeId[] {
+  const { nodes } = evaluate(graph, parseGraphQuery(query), tags);
+  return graph.nodes.filter(({ id }) => nodes.has(id)).map(({ id }) => id);
+}
+
 /** Select a valid attributed subgraph through the restricted tag algebra. */
 export function selectGraph(graph: ResolvedGraph, query?: GraphQuery, tags?: TagIndex): SelectedGraph {
   if (query === undefined) return graph;

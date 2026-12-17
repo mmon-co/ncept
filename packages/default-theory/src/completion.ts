@@ -32,6 +32,7 @@ export type Predicate =
   | { readonly not: Predicate }
   | { readonly latest: { readonly per: readonly Field[]; readonly of: Predicate } }
   | { readonly field: Field; readonly is: Json };
+export type CompletionBinding = Completion | "feature-use";
 export const COMPLETION_PROPERTY = "pedagogy:completion";
 
 const fields: readonly string[] = [
@@ -59,7 +60,7 @@ export function validateCompletion(
     readonly materials: readonly { readonly playground: string; readonly id: string }[];
   },
   path = COMPLETION_PROPERTY,
-): asserts value is Completion {
+): asserts value is CompletionBinding {
   checkCompletion(value, path, {
     node: (id) => graph.nodes.some((node) => node.id === id),
     material: (playground, id) => graph.materials.some((m) => m.playground === playground && m.id === id),
@@ -82,6 +83,7 @@ function checkCompletion(
   path: string,
   has: { node: (id: NodeId) => boolean; material: (playground: string, id: string) => boolean },
 ): void {
+  if (value === "feature-use") return;
   function fail(at: string, message: string): never {
     throw new Error(at + ": " + message);
   }
@@ -312,8 +314,8 @@ export function evaluateCompletion(
 }
 
 /** Hosts discover report producers in the query instead of recognizing a canonical binding. */
-export function completionNamesPlayground(query: Completion | undefined, playground: string): boolean {
-  if (query === undefined) return false;
+export function completionNamesPlayground(query: CompletionBinding | undefined, playground: string): boolean {
+  if (query === undefined || query === "feature-use") return false;
   function names(predicate: Predicate): boolean {
     if ("all" in predicate) return predicate.all.some(names);
     if ("any" in predicate) return predicate.any.some(names);

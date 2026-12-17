@@ -16,7 +16,12 @@ import {
 import type { Program } from "@mmon-co/ncept-core/observations";
 import type { ChatContext, ChatSetup } from "@mmon-co/ncept-core/theory";
 import type { HostCapability, SessionMode } from "@mmon-co/ncept-core/theory";
-import { CATALOG_MODE_TOOLS, CATALOG_MODE_TITLES, CATALOG_MODE_METADATA_KEYS } from "./catalog-contract.js";
+import {
+  CATALOG_MODE_TOOLS,
+  CATALOG_MODE_CORE_TOOLS,
+  CATALOG_MODE_TITLES,
+  CATALOG_MODE_METADATA_KEYS,
+} from "./catalog-contract.js";
 import { isDefaultObservation, isMemory, memoryDefault, type DefaultState } from "./state.js";
 import { skillBody, skillResources, skillsForMode, tutorSystemPrompt } from "./skills.js";
 import { catalogToolsForMode } from "./catalog.js";
@@ -160,7 +165,7 @@ export function documentListing(ctx: ChatContext<DefaultState>) {
   return { documents, candidates: recommendableAffordances(ctx, documents) };
 }
 
-function chatSkills(mode: string | undefined) {
+export function chatSkills(mode: string | undefined) {
   return skillsForMode(mode).map((meta) => ({
     ...meta,
     resources: skillResources(meta.name),
@@ -200,7 +205,7 @@ function tutorOpening(ctx: ChatContext<DefaultState>): string | undefined {
       ctx.graph,
       nodes,
       ctx.missions?.find(({ id }) => id === here.mission.id),
-      here.section.milestone,
+      here,
     );
   return [
     "Initial tutor-led turn (host context, not learner speech). " +
@@ -274,14 +279,19 @@ function* setup(
   for (const node of ctx.about)
     if (!ctx.graph.nodes.some(({ id }) => id === node)) throw new Error(`Missing Node ${node}`);
   const { here, ...progress } = ctx.lesson ?? {};
+  const { position: _position, ...lesson } = here ?? {};
   const prompt = tutorSystemPrompt(mode);
   const { documents, candidates } = documentListing(ctx);
   const offered = linkedDocuments(ctx, documents, ctx.tutorMessages ?? []);
   const retention = dueNodes(ctx);
+  const missions = ctx.missions?.map(({ plan: _plan, ...mission }) => mission);
+  const entry = ctx.entry;
+  const missionId = entry?.kind === "checkpoint" ? entry.missionId : entry?.kind === "mission" ? entry.id : undefined;
+  const plan = here === undefined ? ctx.missions?.find(({ id }) => id === missionId)?.plan : undefined;
   return {
     prompt,
     context: [
-      ...evaluationContext(ctx),
+      ...(yield* evaluationContext(ctx)),
       tutorOpening(ctx),
       offered.length
         ? `Application help already offered in this Session (once-only asides):\n${JSON.stringify(offered)}\nKeep subsequent replies on the learner's task unless they ask for more application help.`
@@ -293,13 +303,14 @@ function* setup(
         ? `This Session is attached to ${ctx.about.join(", ")}. Current Node memory (other Sessions' spans and Records; use the memory tool for more):\n\n${scopedMemory(ctx) || "(none)"}`
         : "This Session is attached to no Nodes; name Nodes explicitly where a tool needs them.",
       ...(ctx.entry === undefined ? [] : [`Session opening (host-resolved facts):\n${JSON.stringify(ctx.entry)}`]),
-      ...(ctx.missions?.length ? [`Current Missions (context data):\n${JSON.stringify(ctx.missions)}`] : []),
+      ...(missions?.length ? [`Current Missions (context data):\n${JSON.stringify(missions)}`] : []),
+      plan === undefined ? undefined : `Active Mission plan (learner-facing prose):\n${JSON.stringify(plan)}`,
       retention.length ? `Due and fading Nodes (most overdue first):\n${JSON.stringify(retention)}` : undefined,
       ...(here === undefined
         ? []
         : [
             `Current Lesson progress (current theory reading):\n${JSON.stringify({
-              lesson: here,
+              lesson,
               guidance: lessonGuidance(ctx.graph, here.nodes),
               ...progress,
               completion: here.nodes.map((node) => ({
@@ -340,6 +351,8 @@ function catalogCapabilities(mode: keyof typeof CATALOG_MODE_TOOLS): readonly Ho
 export const modes = {
   empty: {
     title: CATALOG_MODE_TITLES.empty,
+    description:
+      "Answer a specific question, explain a concept, or have an ordinary conversation without making a learning plan.",
     frontTab: "map",
     entry: { required: false, kinds: [] },
     capabilities: catalogCapabilities("empty"),
@@ -351,6 +364,7 @@ export const modes = {
   },
   charting: {
     title: CATALOG_MODE_TITLES.charting,
+    description: "Work out what to learn and make a guided plan for a subject, curriculum, or longer-term goal.",
     frontTab: "map",
     noteTemplates: [
       { id: "default.charting.note.known", defaultMessage: "I already know this." },
@@ -360,6 +374,7 @@ export const modes = {
     ],
     entry: { required: false, kinds: ["goal", "mission", "target", "checkpoint"] },
     capabilities: catalogCapabilities("charting"),
+    coreTools: CATALOG_MODE_CORE_TOOLS.charting,
     graphDraftBatch,
     switches: [{ mode: "lesson", then: "next", carry: { kind: "brief" } }],
     setup: (ctx) => setup(ctx, "charting"),
@@ -378,6 +393,7 @@ export const modes = {
     frontTab: "document",
     entry: { required: true, kinds: ["mission", "target"] },
     capabilities: catalogCapabilities("lesson"),
+    coreTools: CATALOG_MODE_CORE_TOOLS.lesson,
     graphDraftBatch,
     metadataKeys: CATALOG_MODE_METADATA_KEYS.lesson,
     switches: [
@@ -387,6 +403,11 @@ export const modes = {
         mode: "charting",
         then: "aside",
         carry: { kind: "compacted", focus: "Re-chart the current Lesson and its blockers" },
+      },
+      {
+        mode: "authoring",
+        then: "aside",
+        carry: { kind: "compacted", focus: "Author or rework Materials for the current Lesson" },
       },
     ],
     setup: (ctx) => setup(ctx, "lesson"),

@@ -54,13 +54,55 @@ export async function seedCheckIns(profileDir: string) {
   const lesson = await host.sessions.begin({ kind: "continue", missionId: "check-in-due" });
   const { tools } = await host.sessions.turn(lesson, {});
   const record = tools.find(({ name }) => name === "record_demonstration");
-  if (!record) throw new Error("Seed did not open the first Lesson");
+  const watch = tools.find(({ name }) => name === "evaluation_watch");
+  if (!record || !watch) throw new Error("Seed did not open the first Lesson");
+  const task = "How many liberties does D4 have with only C4 occupied?";
+  const posed = await watch.run({
+    task,
+    rubric: [{ node: milestone, criteria: ["Three liberties"] }],
+    unaided: true,
+    grader: "tutor",
+  });
+  const check = posed.content && Object.getOwnPropertyDescriptor(posed.content, "check")?.value;
+  if (typeof check !== "string") throw new Error("Seed did not pose a check");
+  const at = new Date().toISOString();
+  await host.profile.writeSession(
+    lesson.surface,
+    {
+      header: { type: "session", version: 3, id: lesson.id, timestamp: at, cwd: profileDir },
+      entries: [
+        {
+          type: "message",
+          id: "seed-pose",
+          parentId: null,
+          timestamp: at,
+          message: {
+            role: "assistant",
+            content: [{ type: "text", text: task }],
+            api: "scripted",
+            provider: "scripted",
+            model: "scripted",
+            usage: {},
+            stopReason: "stop",
+            timestamp: Date.now(),
+          },
+        },
+        {
+          type: "message",
+          id: "seed-answer",
+          parentId: "seed-pose",
+          timestamp: at,
+          message: { role: "user", content: "Three.", timestamp: Date.now() },
+        },
+      ],
+    },
+    { trusted: true },
+  );
   await record.run({
     node: milestone,
     outcome: "success",
-    unaided: true,
+    check,
     grader: "tutor",
-    task: "How many liberties does D4 have with only C4 occupied?",
     response: "Three.",
   });
   await host.sessions.close(lesson);

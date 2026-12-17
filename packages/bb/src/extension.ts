@@ -10,6 +10,7 @@ import {
   type BeginSession,
   type OpenSession,
 } from "@mmon-co/ncept-pi/events";
+import { isSessionEntryRefused } from "@mmon-co/ncept-local";
 import { entrySchema } from "./entries";
 
 function isHandoff(value: unknown): value is OpenSession {
@@ -36,9 +37,18 @@ export default function conceptBb(pi: ExtensionAPI) {
     return JSON.parse(result.stdout);
   }
 
+  let refusal: string | undefined;
+  function stopRefused(ctx: ExtensionContext) {
+    if (!refusal) return false;
+    console.error(refusal);
+    ctx.shutdown();
+    return true;
+  }
+
   pi.registerCommand("concept-kickoff", {
     description: "Begin a tutor-led Session from host context",
-    handler: async (instruction) => {
+    handler: async (instruction, ctx) => {
+      if (stopRefused(ctx)) return;
       pi.sendMessage(
         {
           customType: "ncept.opening",
@@ -50,7 +60,6 @@ export default function conceptBb(pi: ExtensionAPI) {
     },
   });
 
-  let refusal: string | undefined;
   let associated: string | undefined;
   async function associate(ctx: ExtensionContext) {
     const entry = ctx.sessionManager
@@ -67,12 +76,7 @@ export default function conceptBb(pi: ExtensionAPI) {
   // session_start errors are reported by pi but do not stop the first prompt.
   // Consume input before the pi extension can prepare an ordinary empty Session instead.
   pi.on("input", (_event, ctx) => {
-    if (!refusal) return;
-    // bb reports an exited pi process, including stderr, as a failed turn.
-    // A handled prompt alone leaves its bridge waiting for agent_end.
-    console.error(refusal);
-    ctx.shutdown();
-    return { action: "handled" };
+    if (stopRefused(ctx)) return { action: "handled" };
   });
 
   pi.on("before_agent_start", async (_event, ctx) => {
@@ -101,7 +105,7 @@ export default function conceptBb(pi: ExtensionAPI) {
         await begin();
       } catch (error) {
         refusal = "Could not start this learning Session: " + (error instanceof Error ? error.message : String(error));
-        pi.appendEntry("ncept.entry-refused", refusal);
+        if (isSessionEntryRefused(error)) pi.appendEntry("ncept.entry-refused", refusal);
         return;
       }
       await associate(ctx);

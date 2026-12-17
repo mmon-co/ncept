@@ -354,6 +354,14 @@ export function projectDefault(graph: ResolvedGraph, state: DefaultState): Theor
         ...facts.assessment,
         ...(isDefaultKnown(node) && node.schedule ? { rank: node.schedule.retrievability } : {}),
       },
+      ...(node.featureUseComplete === undefined
+        ? []
+        : [
+            {
+              tag: node.featureUseComplete ? "feature-use:complete" : "feature-use:pending",
+              cites: node.featureUses.map(({ id }) => id),
+            },
+          ]),
       ...facts.tags,
       ...reviews.flatMap(([tag, members]) =>
         members.has(id)

@@ -3,7 +3,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { composePatch, emptyPatch, isObservation, type Mission } from "@mmon-co/ncept-core";
-import { defaultTheory } from "@mmon-co/ncept-default-theory";
+import { defaultTheory, skillBody } from "@mmon-co/ncept-default-theory";
 import { init, openHost, openLearningReader, openProfile, type HostChatSetup, type Model } from "../src/index";
 
 const dirs: string[] = [];
@@ -43,13 +43,23 @@ function tool(setup: HostChatSetup, name: string) {
   if (!found) throw new Error("Missing " + name);
   return found;
 }
-async function demonstrate(setup: HostChatSetup) {
+async function poseAddition(setup: HostChatSetup): Promise<string> {
+  const pose = await tool(setup, "evaluation_watch").run({
+    task: "What is 2 + 3?",
+    rubric: [{ node: "node-addition", criteria: ["5"] }],
+    unaided: true,
+    grader: "tutor",
+  });
+  const check = pose.content && Object.getOwnPropertyDescriptor(pose.content, "check")?.value;
+  if (typeof check !== "string") throw new Error("Missing pose id");
+  return check;
+}
+async function demonstrate(setup: HostChatSetup, check: string) {
   return tool(setup, "record_demonstration").run({
     node: "node-addition",
     outcome: "success",
-    unaided: true,
+    check,
     grader: "tutor",
-    task: "What is 2 + 3?",
     response: "5",
   });
 }
@@ -57,9 +67,11 @@ async function demonstrate(setup: HostChatSetup) {
 test("a goal switches to a Lesson, records a demonstration, and the next Session reads it", async () => {
   setSystemTime(new Date("2026-11-07T12:00:00Z"));
   const { host, dir, ref } = await seeded();
+  const plan = "Combine small sets before using written sums.";
   const mission: Mission = {
     id: "addition",
     statement: "Add integers",
+    plan,
     priority: 1,
     targets: [{ node: "node-addition", provenance: ref }],
   };
@@ -67,6 +79,7 @@ test("a goal switches to a Lesson, records a demonstration, and the next Session
   const goal = await host.sessions.open({ mode: "charting", entry: { kind: "goal", text: "Learn addition" } });
   const chart = await host.sessions.turn(goal, {});
   expect(chart.tools.some(({ name }) => name === "record_demonstration")).toBe(false);
+  expect(chart.context).not.toContain(plan);
   const switched = await tool(chart, "propose").run({
     op: "mode",
     input: {
@@ -78,7 +91,27 @@ test("a goal switches to a Lesson, records a demonstration, and the next Session
   if (!switched.switch) throw new Error("No mode switch");
   const lesson = await host.sessions.open(switched.switch);
   const setup = await host.sessions.turn(lesson, {});
-  await demonstrate(setup);
+  expect(tool(setup, "edit_graph_draft")).toBeDefined();
+  expect((await tool(setup, "skill").run({ name: "chart" })).content).toMatchObject({ body: skillBody("chart") });
+  const edit = tool(setup, "edit_metadata");
+  const nodes = ["node-addition"];
+  const before = await host.profile.files();
+  const refusal = await edit
+    .run({ nodes, properties: { "pedagogy:milestone": true } })
+    .catch((error: unknown) => error);
+  expect(refusal).toEqual(new Error("Metadata key is not editable in this mode"));
+  expect(await host.profile.files()).toEqual(before);
+  expect((await edit.run({ nodes, properties: { "pedagogy:completion": null } })).content).toHaveProperty("patch");
+  const opening = /^Lesson opening facts: (.+)$/m.exec(setup.context ?? "")?.[1];
+  if (opening === undefined) throw new Error("Missing Lesson opening facts");
+  expect(JSON.parse(opening)).toMatchObject({
+    plan,
+    lesson: { number: 1, of: 1 },
+    section: { number: 1, of: 1, name: "Add integers" },
+    arc: [{ node: "node-addition", cleared: false, current: true }],
+  });
+  const check = await poseAddition(setup);
+  setSystemTime(new Date("2026-11-07T12:00:01Z"));
   await host.profile.writeSession(
     lesson.surface,
     {
@@ -104,13 +137,14 @@ test("a goal switches to a Lesson, records a demonstration, and the next Session
           type: "message",
           id: "answer",
           parentId: "task",
-          timestamp: "2026-11-07T12:00:00Z",
+          timestamp: "2026-11-07T12:00:01Z",
           message: { role: "user", content: "5", timestamp: Date.now() },
         },
       ],
     },
     { trusted: true },
   );
+  await demonstrate(setup, check);
   await host.sessions.close(lesson);
   const reopened = await openHost({
     profileDir: dir,
@@ -234,7 +268,26 @@ test("a missed learner-day fires day.ended once across host restarts", async () 
   const { host, dir } = await seeded(true, model);
   await host.config.update({ ...(await host.config.read()), timezone: "UTC" });
   const session = await host.sessions.open({ mode: "lesson", entry: { kind: "target", node: "node-addition" } });
-  await demonstrate(await host.sessions.turn(session, {}));
+  const setup = await host.sessions.turn(session, {});
+  const check = await poseAddition(setup);
+  setSystemTime(new Date("2026-11-07T12:00:01Z"));
+  await host.profile.writeSession(
+    session.surface,
+    {
+      header: { type: "session", version: 3, id: session.id, timestamp: "2026-11-07T12:00:00Z", cwd: dir },
+      entries: [
+        {
+          type: "message",
+          id: "answer",
+          parentId: null,
+          timestamp: "2026-11-07T12:00:01Z",
+          message: { role: "user", content: "5", timestamp: Date.now() },
+        },
+      ],
+    },
+    { trusted: true },
+  );
+  await demonstrate(setup, check);
   await host.sessions.close(session);
   setSystemTime(new Date("2026-11-08T12:00:00Z"));
   const options = { profileDir: dir, theories: [defaultTheory], model, confirm: async () => true };

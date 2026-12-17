@@ -90,6 +90,8 @@ export interface LessonActivity {
   readonly kind: "lesson";
   /** Nodes touched by the Session's Records, including its related Material surfaces. */
   readonly nodes: readonly NodeId[];
+  /** Stop identities (lessonStopId) served on the Session's selected branch. */
+  readonly satStops: readonly string[];
   /** Related Material surfaces owned by the same Session. */
   readonly relatedSurfaces?: readonly string[];
 }
@@ -163,6 +165,12 @@ export type CurrentLesson = Readonly<{
   name: string;
   section: Readonly<{ number: number; milestone: NodeId; name: string }>;
   nodes: readonly NodeId[];
+  position?: LessonPosition;
+}>;
+/** The structural route around the current Lesson, without estimates or upcoming work. */
+export type LessonPosition = Readonly<{
+  sections: readonly Readonly<{ number: number; milestone: NodeId; cleared: boolean }>[];
+  previousCleared?: Pick<LessonReading, "number" | "name" | "nodes"> & Required<Pick<LessonReading, "origin">>;
 }>;
 export type LessonNodeReading = Readonly<{
   id: NodeId;
@@ -198,6 +206,7 @@ export type MissionContext = Readonly<{
   change: string;
   statement: string;
   shortName?: string;
+  plan?: string;
   nodes: readonly NodeId[];
   targets?: readonly NodeId[];
   priority: number;
@@ -222,6 +231,8 @@ export type ChatContext<S> = Context<S> &
     unscopedNodes?: readonly NodeId[];
     /** Tutor text on the current conversation branch, before this turn; not recorded evidence. */
     tutorMessages?: readonly string[];
+    /** Selected learner messages in conversation order, with host timestamps, for check binding. */
+    learnerMessages?: readonly { readonly id: string; readonly at: number }[];
     /** Present for a tutor-led opening, before any speech in this Session. */
     opening?: Readonly<{ latestLearnerMessage?: string }>;
     /** Evidence accepted in this Session, including its Material surfaces. */

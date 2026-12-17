@@ -96,7 +96,8 @@ async function restore() {
       .parse(JSON.parse(await readFile(path, "utf8")));
     const replace = (path: string) => {
       for (const suffix of ["/packages/pi", "/packages/bb", "/packages/bb/scripts/encounter-provider.ts"]) {
-        if (path.startsWith(durable + "__worktrees/") && path.endsWith(suffix)) return durable + suffix;
+        if (path === root + suffix || (path.startsWith(durable + "__worktrees/") && path.endsWith(suffix)))
+          return durable + suffix;
       }
       return path;
     };

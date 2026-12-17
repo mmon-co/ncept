@@ -129,6 +129,7 @@ export async function missionBundle(
     id: randomUUID(),
     preselected: true,
     statement: mission.statement,
+    ...(mission.plan === undefined ? {} : { plan: mission.plan }),
     shortName: title,
     targetNodes,
     ...(mission.guidance?.length ? { guidance: mission.guidance } : {}),
@@ -539,6 +540,7 @@ export function connectHub(
           selectedMissions.push({
             id: `mission-${randomUUID()}`,
             statement: item.statement,
+            ...(item.plan === undefined ? {} : { plan: item.plan }),
             priority: 1,
             targets: item.targetNodes.map((id) => ({ node: node(id), provenance: adopted })),
             ...(item.guidance === undefined ? {} : { guidance: relocateGuidance(item.guidance, node) }),

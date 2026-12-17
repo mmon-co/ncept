@@ -3,6 +3,10 @@ import {
   resolvePatchBundle,
   readMissionPath,
   lessonHere,
+  lessonPosition,
+  lessonStopId,
+  type LessonActivity,
+  type NodeId,
   setActive,
   sessionNumber,
   type MissionRun,
@@ -34,9 +38,9 @@ const goalTracker: Theory<void> = {
   *event() {},
 };
 
-test("Theory-named numbered and unnumbered stops retain identity through public path, attachment and past", () => {
+function graphOf(...nodes: NodeId[]) {
   const ref = { identity: "patch-goals", digest: `sha256:${"a".repeat(64)}` } as const;
-  const graph = resolvePatchBundle({
+  return resolvePatchBundle({
     terminal: ref,
     revisions: [
       {
@@ -44,11 +48,15 @@ test("Theory-named numbered and unnumbered stops retain identity through public 
         bases: [],
         metadata: { properties: {}, citations: [] },
         delta: {
-          operations: [{ kind: "add-node", node: { id: "node-goal" } }],
+          operations: nodes.map((id) => ({ kind: "add-node", node: { id } })),
         },
       },
     ],
   });
+}
+
+test("Theory-named numbered and unnumbered stops retain identity through public path, attachment and past", () => {
+  const graph = graphOf("node-goal");
   const projection = goalTracker.project(graph, undefined);
   const path = goalTracker.path?.({
     graph,
@@ -92,3 +100,67 @@ test("Theory-named numbered and unnumbered stops retain identity through public 
     { kind: "session", session: "notes", at },
   ]);
 });
+
+test.each([
+  { zeroBased: true, prerequisites: false, numbers: [0, 1, 2], count: 2 },
+  { zeroBased: true, prerequisites: true, numbers: [1, 2, 3, 4], count: 4 },
+  { zeroBased: false, prerequisites: false, numbers: [1, 2, 3], count: 3 },
+])(
+  "placement and credited stops retain structural addresses ($numbers)",
+  ({ zeroBased, prerequisites, numbers, count }) => {
+    const graph = graphOf("node-prerequisite", "node-placement", "node-practice", "node-goal");
+    const projection = goalTracker.project(graph, undefined);
+    const stop = (node: NodeId) => ({ kind: "lesson", nodes: [node], numbered: true });
+    const path = {
+      ...(zeroBased ? { zeroBased: true as const } : {}),
+      sections: [
+        {
+          milestone: "node-placement" as const,
+          lessons: [...(prerequisites ? [stop("node-prerequisite")] : []), stop("node-placement")],
+        },
+        { milestone: "node-goal" as const, lessons: [stop("node-practice"), stop("node-goal")] },
+      ],
+      warnings: [],
+    };
+    const theory: Theory<void> = {
+      ...goalTracker,
+      progress: (_graph, _projection, nodes) =>
+        Object.fromEntries(
+          nodes.map((node) => [
+            node,
+            { status: node === "node-placement" || node === "node-prerequisite" ? "done" : "open" },
+          ]),
+        ),
+    };
+    const activity: LessonActivity = {
+      kind: "lesson",
+      surface: "placement-sitting",
+      startedAt: "2026-11-06T00:00:00.000Z",
+      activeMs: 60_000,
+      nodes: ["node-placement"],
+      satStops: [lessonStopId(["node-placement"])],
+    };
+    for (const { activities, origin } of [
+      { activities: [], origin: "credited" },
+      { activities: [{ ...activity, satStops: [] }], origin: "credited" },
+      {
+        activities: [{ ...activity, satStops: [lessonStopId(["node-placement", "node-practice"])] }],
+        origin: "credited",
+      },
+      { activities: [activity], origin: "lesson" },
+    ] as const) {
+      const reading = readMissionPath(path, theory, { graph, projection, observations: [], activities });
+      expect(reading.sections.map(({ number }) => number)).toEqual(zeroBased ? [0, 1] : [1, 2]);
+      expect(reading.sections.flatMap(({ lessons }) => lessons.map(({ number }) => number))).toEqual([...numbers]);
+      expect(reading.lessonCount).toBe(count);
+      const here = lessonHere(reading);
+      const expectedCurrent = numbers.at(-2);
+      if (!here || expectedCurrent === undefined) throw new Error("Expected the Section 1 Lesson to be open");
+      expect(here.lesson.number).toBe(expectedCurrent);
+      const previous = lessonPosition(reading, here.lesson.number).previousCleared;
+      expect(previous?.number).toBe(numbers.at(-3));
+      expect(previous?.nodes).toEqual(["node-placement"]);
+      expect(previous?.origin).toBe(origin);
+    }
+  },
+);
