@@ -240,6 +240,17 @@ function lessonGuidance(graph: ChatContext<DefaultState>["graph"], nodes: readon
   return pooled.size ? [...pooled.values()] : undefined;
 }
 
+/** The transitive prerequisite cone, excluding the Lesson's own focus. */
+export function lessonPrerequisites(graph: ChatContext<DefaultState>["graph"], nodes: readonly NodeId[]) {
+  const focus = new Set(nodes);
+  const prerequisites = new Set<NodeId>();
+  for (const node of focus) {
+    const result = route(graph, node);
+    if (result.kind === "found") for (const { id } of result.nodes) if (!focus.has(id)) prerequisites.add(id);
+  }
+  return prerequisites;
+}
+
 function dueNodes(ctx: ChatContext<DefaultState>) {
   const { graph, state, entry } = ctx;
   const due = defaultQueryTokens["review:due"](state, graph);
@@ -247,12 +258,7 @@ function dueNodes(ctx: ChatContext<DefaultState>) {
   if (due.size === 0 && fading.size === 0) return [];
 
   const here = ctx.lesson?.here;
-  const focus = new Set(here?.nodes);
-  const prerequisites = new Set<NodeId>();
-  for (const node of focus) {
-    const result = route(graph, node);
-    if (result.kind === "found") for (const { id } of result.nodes) if (!focus.has(id)) prerequisites.add(id);
-  }
+  const prerequisites = lessonPrerequisites(graph, here?.nodes ?? []);
   const missionId = here?.mission.id ?? (entry?.kind === "mission" ? entry.id : undefined);
   const mission = ctx.missions?.find(({ id }) => id === missionId);
   const scope = new Set([...ctx.about, ...(mission?.nodes ?? []), ...prerequisites]);
