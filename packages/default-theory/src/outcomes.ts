@@ -77,6 +77,7 @@ export interface AttemptOutcome {
     /** Empty when the response is retained but no Node can receive evidence from it. */
     readonly about: readonly NodeId[];
     readonly prompt: string;
+    readonly conditions?: string;
     readonly presentation?: string;
     readonly answer:
       | {
