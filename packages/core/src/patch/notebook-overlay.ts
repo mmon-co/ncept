@@ -543,7 +543,6 @@ async function resolveTouchedEntities(
     { revisions, closure: new Map() },
     undefined,
     undefined,
-    undefined,
     path,
     scopes,
     aliases,

@@ -14,7 +14,6 @@ import {
 } from "./node-aliases.js";
 import { joinExport, narrowExport, type Export } from "./base-export.js";
 import { canonicalJson } from "../digest.js";
-import { candidateRevision } from "./release.js";
 import {
   canonicalMaterial,
   materialBodyError,
@@ -28,7 +27,6 @@ import type {
   BaseRef,
   ClosedPatchBundle,
   ContributionProvenance,
-  ProvenanceEntries,
   EdgeId,
   ExactContributionMask,
   ExactPatchRef,
@@ -334,242 +332,6 @@ export function rebaseVariantOperations(
   };
 }
 
-function variantOverlayBundle(
-  source: ClosedPatchBundle,
-  variant: ClosedPatchBundle,
-  sourceVersion: string,
-  availablePlaygrounds?: ReadonlySet<string>,
-): { readonly bundle: ClosedPatchBundle; readonly staleMasks: ExactContributionMask[]; readonly applied: boolean } {
-  const sourceGraph = resolvePatchBundle(source, availablePlaygrounds);
-  const owner = variant.revisions.find(({ ref }) => sameExactPatchRef(ref, variant.terminal));
-  if (!owner) throw new PatchCompileError("invalid-bundle", "terminal variant Patch revision is missing");
-  if (!variantClaimMatches(owner.metadata, source.terminal.identity, sourceVersion))
-    return { bundle: source, staleMasks: [], applied: false };
-
-  const base = owner.bases.find(({ identity }) => identity === source.terminal.identity);
-  if (!base) throw new PatchCompileError("invalid-bundle", "patch:variant-of must name a direct base");
-  const oldGraph = resolvePatchBundle(variant, availablePlaygrounds);
-  if (sameExactPatchRef(base, source.terminal)) return { bundle: variant, staleMasks: [], applied: true };
-  const original = variant.revisions.find(({ ref }) => sameExactPatchRef(ref, base));
-  const current = source.revisions.find(({ ref }) => sameExactPatchRef(ref, source.terminal));
-  if (!original || !current) throw new PatchCompileError("invalid-bundle", "variant source revision is missing");
-
-  const { staleMasks, operations } = rebaseVariantOperations(
-    owner,
-    base,
-    original,
-    current,
-    oldGraph.nodes,
-    new Set(sourceGraph.nodes.map(({ id }) => id)),
-  );
-  const revisions = new Map(
-    [...variant.revisions, ...source.revisions].map((revision) => [exactPatchRefKey(revision.ref), revision]),
-  );
-  revisions.set(exactPatchRefKey(owner.ref), {
-    ...owner,
-    bases: owner.bases.map((ref) => (sameExactPatchRef(ref, base) ? { ...ref, ...source.terminal } : ref)),
-    delta: {
-      ...owner.delta,
-      operations: operations,
-    },
-  });
-  const closure = new Map<string, PatchRevision>();
-  const visit = (ref: ExactPatchRef): void => {
-    const key = exactPatchRefKey(ref);
-    if (closure.has(key)) return;
-    const revision = revisions.get(key);
-    if (!revision)
-      throw new PatchCompileError("unresolvable-dependency", `missing Patch ${ref.identity}@${ref.digest}`);
-    closure.set(key, revision);
-    revision.bases.forEach(visit);
-  };
-  visit(owner.ref);
-  return {
-    bundle: { terminal: owner.ref, revisions: [...closure.values()] },
-    staleMasks,
-    applied: true,
-  };
-}
-
-/** Layer a variant's terminal Patch on a source release. The host supplies that release's
- * version: release names are not part of content identity. `patch:variant-of` is `<PatchId>@<range>`.
- * Outside the claim's range (or without a claim), return the source unchanged. */
-export function resolveVariantBundle(
-  source: ClosedPatchBundle,
-  variant: ClosedPatchBundle,
-  sourceVersion: string,
-  availablePlaygrounds?: ReadonlySet<string>,
-): VariantResolution {
-  const layer = variantOverlayBundle(source, variant, sourceVersion, availablePlaygrounds);
-  return {
-    graph: resolvePatchBundle(layer.applied ? layer.bundle : source, availablePlaygrounds),
-    staleMasks: layer.staleMasks,
-  };
-}
-
-/** The ordered variant layers selected for one adopted source, highest priority last. */
-export interface PatchVariantLayer {
-  readonly source: ClosedPatchBundle;
-  readonly variants: readonly ClosedPatchBundle[];
-  readonly sourceVersion: string;
-}
-
-/** Rebase each mask against the source, never against another translation. A higher layer
- * also masks the lower layers' contributions to that same entity/property, so partial
- * translations retain lower-layer text and Materials do not become conflicting additions. */
-function stackVariantBundles(
-  source: ClosedPatchBundle,
-  variants: readonly ClosedPatchBundle[],
-  sourceVersion: string,
-  availablePlaygrounds?: ReadonlySet<string>,
-): { readonly bundle: ClosedPatchBundle; readonly staleMasks: ExactContributionMask[] } {
-  let bundle = source;
-  const staleMasks: ExactContributionMask[] = [];
-  const sourceRefs = new Set(source.revisions.map(({ ref }) => exactPatchRefKey(ref)));
-  for (const variant of variants) {
-    try {
-      const layer = variantOverlayBundle(source, variant, sourceVersion, availablePlaygrounds);
-      if (!layer.applied) continue;
-      const owner = layer.bundle.revisions.find(({ ref }) => sameExactPatchRef(ref, layer.bundle.terminal));
-      if (!owner || bundle.revisions.some(({ ref }) => sameExactPatchRef(ref, owner.ref))) continue;
-      const masks = owner.delta.operations.flatMap((operation) =>
-        operation.kind === "mask-contribution" ? [operation.mask] : [],
-      );
-      const overrides: SemanticOperation[] = bundle.revisions
-        .filter(({ ref }) => !sourceRefs.has(exactPatchRefKey(ref)))
-        .flatMap((revision) =>
-          revision.delta.operations.flatMap((operation, operationIndex) =>
-            masks
-              .filter((mask) => matchesMask(operation, mask) && contributedValue(operation, mask) !== undefined)
-              .map((mask): SemanticOperation => ({
-                kind: "mask-contribution",
-                mask: { ...mask, source: revision.ref, operationIndex },
-              })),
-          ),
-        );
-      const stacked = {
-        ...owner,
-        bases: owner.bases.map((ref) =>
-          sameExactPatchRef(ref, source.terminal) ? { ...ref, ...bundle.terminal } : ref,
-        ),
-        delta: { ...owner.delta, operations: [...owner.delta.operations, ...overrides] },
-      };
-      const revisions = new Map(
-        [...bundle.revisions, ...layer.bundle.revisions].map((revision) => [exactPatchRefKey(revision.ref), revision]),
-      );
-      revisions.set(exactPatchRefKey(stacked.ref), stacked);
-      const next = { terminal: stacked.ref, revisions: [...revisions.values()] };
-      resolvePatchBundle(next, availablePlaygrounds);
-      bundle = next;
-      staleMasks.push(...layer.staleMasks);
-    } catch (error) {
-      if (!(error instanceof PatchCompileError)) throw error;
-    }
-  }
-  return { bundle, staleMasks };
-}
-
-/** A source release read through a stack of variant layers, as a template copy takes its words.
- * A layer that does not compile over the source gives way, as in a Notebook reading. */
-export function resolveVariantStack(
-  source: ClosedPatchBundle,
-  variants: readonly ClosedPatchBundle[],
-  sourceVersion: string,
-  availablePlaygrounds?: ReadonlySet<string>,
-) {
-  return resolvePatchBundle(
-    stackVariantBundles(source, variants, sourceVersion, availablePlaygrounds).bundle,
-    availablePlaygrounds,
-  );
-}
-
-function composeVariantLayer(
-  notebook: ClosedPatchBundle,
-  source: ClosedPatchBundle,
-  variants: readonly ClosedPatchBundle[],
-  sourceVersion: string,
-  availablePlaygrounds?: ReadonlySet<string>,
-): { readonly bundle: ClosedPatchBundle; readonly staleMasks: ExactContributionMask[] } {
-  const layer = stackVariantBundles(source, variants, sourceVersion, availablePlaygrounds);
-  if (layer.bundle === source) return { bundle: notebook, staleMasks: [] };
-  const terminal = notebook.revisions.find(({ ref }) => sameExactPatchRef(ref, notebook.terminal));
-  if (!terminal) throw new PatchCompileError("invalid-bundle", "Notebook terminal revision is missing");
-  if (!terminal.bases.some((base) => sameExactPatchRef(base, source.terminal)))
-    throw new PatchCompileError("invalid-bundle", "adopted source is not a direct Notebook base");
-  const replacement = candidateRevision(terminal.ref.identity, {
-    bases: terminal.bases.map((base) =>
-      sameExactPatchRef(base, source.terminal) ? { ...base, ...layer.bundle.terminal } : base,
-    ),
-    delta: terminal.delta,
-    metadata: terminal.metadata,
-  });
-  const revisions = new Map(
-    [...notebook.revisions, ...layer.bundle.revisions].map((revision) => [exactPatchRefKey(revision.ref), revision]),
-  );
-  revisions.set(exactPatchRefKey(replacement.ref), replacement);
-  const closure = new Map<string, PatchRevision>();
-  const visit = (ref: ExactPatchRef): void => {
-    const key = exactPatchRefKey(ref);
-    if (closure.has(key)) return;
-    const revision = revisions.get(key);
-    if (!revision)
-      throw new PatchCompileError("unresolvable-dependency", `missing Patch ${ref.identity}@${ref.digest}`);
-    closure.set(key, revision);
-    revision.bases.forEach(visit);
-  };
-  visit(replacement.ref);
-  return {
-    bundle: { terminal: replacement.ref, revisions: [...closure.values()] },
-    staleMasks: layer.staleMasks,
-  };
-}
-
-/** Read an adopted Notebook with its variants layered in their adoption order.
- * A layer that does not compile over its source gives way whole: its learners read the source
- * release rather than losing the graph to one variant's authoring error. */
-export function resolvePatchBundleWithVariants(
-  notebook: ClosedPatchBundle,
-  layers: readonly PatchVariantLayer[],
-  availablePlaygrounds?: ReadonlySet<string>,
-  selection?: PatchSelection,
-): VariantResolution {
-  let projected = notebook;
-  let resolution = resolveBundle(notebook, availablePlaygrounds, undefined, undefined, selection);
-  const staleMasks: ExactContributionMask[] = [];
-  for (const layer of layers) {
-    try {
-      const composed = composeVariantLayer(
-        projected,
-        layer.source,
-        layer.variants,
-        layer.sourceVersion,
-        availablePlaygrounds,
-      );
-      if (composed.bundle === projected) continue;
-      resolution = resolveBundle(composed.bundle, availablePlaygrounds, undefined, undefined, selection);
-      projected = composed.bundle;
-      staleMasks.push(...composed.staleMasks);
-    } catch (error) {
-      if (!(error instanceof PatchCompileError)) throw error;
-    }
-  }
-  return { graph: resolution.graph, staleMasks: [...resolution.staleMasks, ...staleMasks] };
-}
-
-/** Resolve one adopted source's read-time variant. */
-export function resolvePatchBundleWithVariant(
-  notebook: ClosedPatchBundle,
-  source: ClosedPatchBundle,
-  variant: ClosedPatchBundle,
-  sourceVersion: string,
-  availablePlaygrounds?: ReadonlySet<string>,
-): VariantResolution {
-  return resolvePatchBundleWithVariants(
-    notebook,
-    [{ source, variants: [variant], sourceVersion }],
-    availablePlaygrounds,
-  );
-}
 interface Contribution<Value> {
   readonly value: Value;
   readonly provenance: ContributionProvenance;
@@ -682,78 +444,7 @@ export function resolvePatchBundle(
   availablePlaygrounds?: ReadonlySet<string>,
   selection?: PatchSelection,
 ): ResolvedGraph {
-  return resolveBundle(bundle, availablePlaygrounds, undefined, undefined, selection).graph;
-}
-
-/** Read independently authorized direct bases without claiming a closed terminal bundle.
- * If any base is absent, the terminal's own contributions are withheld whole: its overlays,
- * masks, metadata and Material edits have a dependency we cannot establish. No missing-source
- * content is needed to project the remaining complete closures. The terminal is a checkpoint
- * identity, not evidence that this graph is complete or suitable for authoring/export. */
-export function resolveAvailablePatchGraph(
-  terminal: PatchRevision,
-  bases: readonly ClosedPatchBundle[],
-  layers: readonly PatchVariantLayer[] = [],
-  availablePlaygrounds?: ReadonlySet<string>,
-  selection?: PatchSelection,
-): ResolvedGraph {
-  const direct = new Set(terminal.bases.map(exactPatchRefKey));
-  const supplied = new Set(bases.map((base) => exactPatchRefKey(base.terminal)));
-  if (supplied.size !== bases.length || bases.some((base) => !direct.has(exactPatchRefKey(base.terminal))))
-    throw new PatchCompileError("invalid-bundle", "available bases must be distinct direct terminal bases");
-  if (layers.some((layer) => !supplied.has(exactPatchRefKey(layer.source.terminal))))
-    throw new PatchCompileError("invalid-bundle", "variant source must be an available base");
-  const revisions = (bundles: readonly ClosedPatchBundle[]) => [
-    ...new Map(
-      bundles.flatMap((base) => base.revisions).map((revision) => [exactPatchRefKey(revision.ref), revision]),
-    ).values(),
-  ];
-  if (supplied.size === direct.size) {
-    const bundle = { terminal: terminal.ref, revisions: [...revisions(bases), terminal] };
-    const { graph } = resolvePatchBundleWithVariants(bundle, layers, availablePlaygrounds, selection);
-    if (sameExactPatchRef(graph.terminal, terminal.ref)) return graph;
-    // Variant composition changes only the Notebook's base pointers, not its delta.
-    // Its operations still belong to the recorded checkpoint, never the virtual revision.
-    const patch = (ref: ExactPatchRef): ExactPatchRef => (sameExactPatchRef(ref, graph.terminal) ? terminal.ref : ref);
-    const contributions = (chain: readonly ContributionProvenance[]) =>
-      chain.map((contribution) => ({ ...contribution, patch: patch(contribution.patch) }));
-    const provenance = <K extends string>(entries: ProvenanceEntries<K, readonly ContributionProvenance[]>) =>
-      entries.map(([id, chain]) => [id, contributions(chain)] as const);
-    return {
-      ...graph,
-      terminal: terminal.ref,
-      patchOrder: graph.patchOrder.map(patch),
-      provenance: {
-        nodes: provenance(graph.provenance.nodes),
-        edges: provenance(graph.provenance.edges),
-        metadataSets: provenance(graph.provenance.metadataSets),
-        materials: provenance(graph.provenance.materials),
-        metadataProperties: graph.provenance.metadataProperties.map(
-          ([id, properties]) =>
-            [
-              id,
-              Object.fromEntries(Object.entries(properties).map(([key, chain]) => [key, contributions(chain)])),
-            ] as const,
-        ),
-      },
-    };
-  }
-  const projected = bases.map((base) => {
-    const layer = layers.find((candidate) => sameExactPatchRef(candidate.source.terminal, base.terminal));
-    return layer ? stackVariantBundles(base, layer.variants, layer.sourceVersion, availablePlaygrounds).bundle : base;
-  });
-  const roots = projected.map((closure, i) => ({
-    ...terminal.bases.find((ref) => bases[i] && sameExactPatchRef(ref, bases[i].terminal)),
-    ...closure.terminal,
-  }));
-  return resolveBundleUncached(
-    { terminal: terminal.ref, revisions: revisions(projected) },
-    availablePlaygrounds,
-    undefined,
-    roots,
-    selection,
-    terminal.delta.operations,
-  ).graph;
+  return resolveBundle(bundle, availablePlaygrounds, selection).graph;
 }
 
 // A closed bundle is immutable. Compiling its graph and reading it for checks like authored
@@ -767,21 +458,17 @@ const resolutions = new WeakMap<
   }[]
 >();
 
-function resolveBundle(
+export function resolveBundle(
   bundle: ClosedPatchBundle,
   availablePlaygrounds?: ReadonlySet<string>,
-  variantOperations?: ReadonlyMap<number, SemanticOperation | null>,
-  roots?: readonly ExactPatchRef[],
   selection?: PatchSelection,
 ): VariantResolution {
-  if (variantOperations !== undefined || roots !== undefined)
-    return resolveBundleUncached(bundle, availablePlaygrounds, variantOperations, roots, selection);
   const cached = resolutions.get(bundle) ?? [];
   const hit = cached.find(
     (entry) => entry.availablePlaygrounds === availablePlaygrounds && entry.selection === selection,
   );
   if (hit) return hit.resolution;
-  const resolution = resolveBundleUncached(bundle, availablePlaygrounds, undefined, undefined, selection);
+  const resolution = resolveBundleUncached(bundle, availablePlaygrounds, undefined, selection);
   resolutions.set(bundle, [...cached, { availablePlaygrounds, selection, resolution }]);
   return resolution;
 }
@@ -829,7 +516,6 @@ export interface ResolutionPlanHooks {
 export function resolveBundleUncached(
   bundle: ClosedPatchBundle,
   availablePlaygrounds?: ReadonlySet<string>,
-  variantOperations?: ReadonlyMap<number, SemanticOperation | null>,
   roots?: readonly BaseRef[],
   selection?: PatchSelection,
   rootDemand: readonly SemanticOperation[] = [],
@@ -844,7 +530,6 @@ export function resolveBundleUncached(
       terminal,
       path ? { ...ordered, revisions: ordered.revisions.filter((r) => path.has(r)) } : ordered,
       availablePlaygrounds,
-      variantOperations,
       selection,
       path,
       exports,
@@ -1069,7 +754,6 @@ export function resolveOrdered(
   terminal: ExactPatchRef,
   ordered: ReturnType<typeof orderRevisions>,
   availablePlaygrounds?: ReadonlySet<string>,
-  variantOperations?: ReadonlyMap<number, SemanticOperation | null>,
   selection?: PatchSelection,
   path?: Export,
   exports?: ReadonlyMap<string, Export>,
@@ -1135,12 +819,7 @@ export function resolveOrdered(
       if (operation.kind === "add-metadata-set") validateMetadataProperties(operation.metadataSet.properties);
     });
     revision.delta.operations.forEach((original, index) => {
-      const operation =
-        own && variantOperations?.has(index)
-          ? variantOperations.get(index)
-          : path
-            ? path.get(revision)?.get(index)
-            : original;
+      const operation = path ? path.get(revision)?.get(index) : original;
       if (operation?.kind === "mask-contribution") {
         const mask = operation.mask;
         const source = selection?.get(mask.source.identity);

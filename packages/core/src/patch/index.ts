@@ -26,18 +26,7 @@ export * from "./metadata.js";
 export * from "./guidance.js";
 export * from "./capabilities.js";
 export * from "./errors.js";
-export {
-  type VariantResolution,
-  type PatchVariantLayer,
-  resolveVariantBundle,
-  resolveVariantStack,
-  resolvePatchBundleWithVariants,
-  resolvePatchBundleWithVariant,
-  notebookSelection,
-  orderRevisions,
-  resolvePatchBundle,
-  resolveAvailablePatchGraph,
-} from "./resolve.js";
+export { type VariantResolution, notebookSelection, orderRevisions, resolvePatchBundle } from "./resolve.js";
 export * from "./reify.js";
 export * from "./missions.js";
 export {

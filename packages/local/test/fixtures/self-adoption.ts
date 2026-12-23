@@ -8,7 +8,7 @@ import {
   extractSparseClosure,
   relocateMissionSuggestions,
   relocateReifiedEntities,
-  relocateReifiedNodes,
+  relocateOperations,
   sparseStoreFromContents,
   verifySparseBundle,
   type Mission,
@@ -147,7 +147,8 @@ export async function selfAdoptionFixture() {
     target,
     edge,
     noEdge: composePatch(emptyPatch(), [{ kind: "add-node", node: { id: target } }]),
-    legacyOwn: relocateReifiedNodes(content, qualified),
+    // Legacy publishers qualified Nodes but left Edge and MetadataSet IDs relative.
+    legacyOwn: { ...content, delta: { operations: relocateOperations(content.delta, qualified) } },
     stranger: relocateReifiedEntities(chart(true), otherNamespace),
     async close() {
       await site.stop(true);

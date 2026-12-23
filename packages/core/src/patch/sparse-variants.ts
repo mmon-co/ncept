@@ -45,7 +45,6 @@ import {
 import {
   resolveNotebookOverlay,
   resolveWithheldNotebookOverlay,
-  type NotebookOverlay,
   type PreparedNotebookReplay,
 } from "./notebook-overlay.js";
 import {
@@ -639,7 +638,6 @@ async function replayNarrowingVariant(
   const { graph, staleMasks } = resolveBundleUncached(
     { terminal, revisions },
     undefined,
-    undefined,
     withheld ? bases : undefined,
     aliases ? notebookBaseSelection(bases, aliases) : undefined,
     demand,
@@ -725,43 +723,6 @@ export async function tryWorkingVariantReading(
   } catch (error) {
     if (!(error instanceof PatchCompileError || error instanceof UnsupportedStandIns)) throw error;
   }
-}
-
-/**
- * Read the Notebook through the longest supplied prefix whose overlay with it compiles. prefixes
- * follow variantPrefixSets' order; the first, the Notebook's own set, is required, and an absent
- * one is still deriving or refused. Pass availableBases for a withheld reading, as
- * resolveWithheldNotebookOverlay takes them; the variants stand in for their sources there too.
- */
-export async function resolveVariantPrefixOverlay(
-  terminal: ExactPatchRef,
-  store: SparsePatchStore,
-  prefixes: readonly (VariantPrefixReading | undefined)[],
-  availableBases?: readonly BaseRef[],
-  aliases?: NotebookAliasInput,
-): Promise<VariantPrefixReading & { overlay: NotebookOverlay }> {
-  const [own, ...longer] = prefixes;
-  if (!own) return invalid("missing the Notebook's own base set");
-  const original = { bases: storedBases(await readBaseResolutionState(own.base)) };
-  for (const prefix of longer.toReversed()) {
-    if (!prefix) continue;
-    const reading = await tryVariantPrefixOverlay(terminal, store, original, prefix, availableBases, aliases);
-    if (reading) return reading;
-  }
-  const bases = availableBases ?? (await readSparseManifest(store, terminal)).bases;
-  return {
-    ...own,
-    overlay: await resolvePrefixReading(
-      terminal,
-      store,
-      own,
-      bases,
-      availableBases !== undefined,
-      undefined,
-      undefined,
-      aliases,
-    ),
-  };
 }
 
 /** Resolve authorized direct bases with their original takes. Withhold the terminal delta

@@ -3,11 +3,11 @@ import {
   provenanceOf,
   PatchCompileError,
   resolvePatchBundle,
-  resolvePatchBundleWithVariants,
   type ExactPatchRef,
   type Material,
   type PatchRevision,
 } from "../../src/patch";
+import { resolveBundle } from "../../src/patch/resolve";
 
 function root(operations: PatchRevision["delta"]["operations"]): PatchRevision {
   return {
@@ -421,9 +421,8 @@ test("masking a Node removes what cannot stand without it, including what a late
     "f",
   );
   const notebook = based(ref("patch-personal", "a"), [newer.ref, edition.ref]);
-  const { graph, staleMasks } = resolvePatchBundleWithVariants(
+  const { graph, staleMasks } = resolveBundle(
     { terminal: notebook.ref, revisions: [notebook, source, newer, edition] },
-    [],
     undefined,
     new Map([[newer.ref.identity, newer.ref]]),
   );
@@ -488,9 +487,8 @@ test("a selected base that drops a contribution reports the authored mask and re
     ],
   );
   const notebook = based(ref("patch-personal", "b"), [newSource.ref, retained.ref]);
-  const { graph, staleMasks } = resolvePatchBundleWithVariants(
+  const { graph, staleMasks } = resolveBundle(
     { terminal: notebook.ref, revisions: [notebook, oldSource, newSource, retained] },
-    [],
     undefined,
     new Map([[newSource.ref.identity, newSource.ref]]),
   );
