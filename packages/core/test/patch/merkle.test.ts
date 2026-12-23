@@ -3,15 +3,13 @@ import { canonicalJson, contentDigest, sha256Hex, type ContentDigest } from "../
 import {
   packPatchContent,
   patchDirectoryKeyHash,
-  decodePackedOperationAsync,
+  packedPatchReader,
   unpackPatchContent,
   unpackPatchContentAsync,
   manifestDigest,
   chunkDigest,
   chunkBytes,
   manifestBytes,
-  lookupPatchDirectory,
-  lookupPatchDirectoryAsync,
   isPatchChunk,
   isPatchManifest,
   MAX_PATCH_CHUNK_BYTES,
@@ -74,8 +72,11 @@ test("bounded Merkle pages preserve operation positions, inherited subjects and 
   ).toEqual({ manifest: m, chunks });
   expect(unpackPatchContent(m, get)).toEqual(patch);
   expect(await unpackPatchContentAsync(m, async (d) => get(d))).toEqual(patch);
+  const reader = packedPatchReader(get);
   for (const [i, k] of keys.entries())
-    expect(await lookupPatchDirectoryAsync(m.metadataSetIndex, k, get)).toEqual(required(m.edgeMetadataChunks[i])[1]);
+    expect(await reader.lookup(m.metadataSetIndex, patchDirectoryKeyHash(k))).toEqual(
+      required(m.edgeMetadataChunks[i])[1],
+    );
   const fragmented = get(required(m.edgeMetadataChunks[2]?.[1][0]));
   const entry = fragmented?.kind === "operations" && fragmented.operations[0];
   if (!entry || !("fragments" in entry) || typeof entry.fragments === "string")
@@ -84,9 +85,7 @@ test("bounded Merkle pages preserve operation positions, inherited subjects and 
   const { keyHash, ...rest } = entry;
   expect(keyHash).toBe(patchDirectoryKeyHash(keys[2]));
   expect(isPatchChunk({ kind: "operations", operations: [rest] })).toBe(false);
-  expect(await decodePackedOperationAsync({ ...entry, keyHash: "0".repeat(64) }, get).then(() => "", String)).toContain(
-    "key hash",
-  );
+  expect(await reader.decode({ ...entry, keyHash: "0".repeat(64) }).then(() => "", String)).toContain("key hash");
   expect(new Set(entry.fragments).size).toBeLessThan(entry.fragments.length);
   expect(() => unpackPatchContent(m, (d) => (d === entry.fragments[0] ? undefined : get(d)))).toThrow();
   expect(() => unpackPatchContent({ ...m, operationCount: m.operationCount + 1 }, get)).toThrow();
@@ -116,7 +115,7 @@ test("an oversized Material header is bounded and checked against its indexed op
   ).toThrow("incorrect Material projection");
 });
 
-test("large directory buckets take one search path; large candidate sets use bounded ordered pages", () => {
+test("large directory buckets take one search path; large candidate sets use bounded ordered pages", async () => {
   const keys: MetadataSetId[] = [];
   for (let i = 0; keys.length < 2100; i++) {
     const key: MetadataSetId = `metadata-${i}`;
@@ -140,17 +139,22 @@ test("large directory buckets take one search path; large candidate sets use bou
     reads.push(c);
     return c;
   };
-  expect(lookupPatchDirectory(m.metadataSetIndex, required(keys[0]), get)).toEqual(
+  const reader = packedPatchReader(get);
+  expect(await reader.lookup(m.metadataSetIndex, patchDirectoryKeyHash(required(keys[0])))).toEqual(
     required(m.nodeMetadataChunks[0])[1],
   );
   expect(reads.map((c) => c.kind)).toEqual(["directory-branch", "directory-leaf"]);
   reads.length = 0;
-  expect(lookupPatchDirectory(m.metadataSetIndex, common, get)).toHaveLength(3700);
+  expect(await reader.lookup(m.metadataSetIndex, patchDirectoryKeyHash(common))).toHaveLength(3700);
   expect(reads.some((c) => c.kind === "digest-branch")).toBe(true);
   expect(reads.every((c) => isPatchChunk(c) && chunkBytes(c) <= MAX_PATCH_CHUNK_BYTES)).toBe(true);
-  expect(() =>
-    lookupPatchDirectory(m.metadataSetIndex, common, (d) => (get(d).kind === "digest-leaf" ? undefined : get(d))),
-  ).toThrow();
+  const incomplete = packedPatchReader((d) => (get(d).kind === "digest-leaf" ? undefined : get(d)));
+  expect(
+    await incomplete.lookup(m.metadataSetIndex, patchDirectoryKeyHash(common)).then(
+      () => false,
+      () => true,
+    ),
+  ).toBe(true);
 });
 
 test("spilled operation fragments preserve repeated subtrees and verify every traversed digest", () => {
