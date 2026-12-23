@@ -69,7 +69,7 @@ function parseInterpretations(
   if (!object(raw) || !Array.isArray(raw.interpretations) || raw.interpretations.length > MAX_INTERPRETATIONS)
     throw new Error("Interpretation judgment must return at most three interpretations");
   const allowedNodes = new Set(scope);
-  return raw.interpretations.map((value): InterpretationProposal => {
+  return raw.interpretations.flatMap((value): InterpretationProposal[] => {
     if (
       !object(value) ||
       typeof value.text !== "string" ||
@@ -106,14 +106,18 @@ function parseInterpretations(
     if (
       nodes.some((node) => !cites.some((id) => sources.get(id)?.includes(node))) ||
       cites.some((id) => !nodes.some((node) => sources.get(id)?.includes(node)))
-    )
-      throw new Error("Interpretation judgment cited unsupported Nodes");
-    return {
-      text: value.text.trim(),
-      tags: [...new Set(tags)].sort(),
-      cites: [...cites].sort(),
-      nodes: [...nodes].sort(),
-    };
+    ) {
+      // The prose still refers to the original Nodes and sources; don't narrow its attribution.
+      return [];
+    }
+    return [
+      {
+        text: value.text.trim(),
+        tags: [...new Set(tags)].sort(),
+        cites: [...cites].sort(),
+        nodes: [...nodes].sort(),
+      },
+    ];
   });
 }
 
