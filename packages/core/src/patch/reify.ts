@@ -14,7 +14,6 @@ import { discoveryTags } from "./metadata.js";
 import { isGuidanceEntries, GUIDANCE_PROPERTIES } from "./guidance.js";
 import { CAPABILITY_PROPERTIES } from "./capabilities.js";
 import {
-  NO_NODE_ALIASES,
   NO_NOTEBOOK_ALIASES,
   publisherQualifiers,
   relativeNodeId,
@@ -548,15 +547,6 @@ function capture(
       ],
     },
   };
-}
-
-/** Relocate only the Nodes authored by this capture, after its exact base takes are fixed. */
-export function relocateReifiedNodes(
-  content: PatchContent,
-  node: (id: NodeId) => NodeId,
-  aliases = NO_NODE_ALIASES,
-): PatchContent {
-  return relocateReified(content, node, { ...NO_NOTEBOOK_ALIASES, nodes: aliases });
 }
 
 /** Qualify the entities authored by this capture; retained references use their stored IDs. */

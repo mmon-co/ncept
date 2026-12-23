@@ -7,16 +7,18 @@ import {
   packPatchContent,
   readOverlaidGraph,
   resolveSparsePatchWithVariants,
-  resolveVariantPrefixOverlay,
+  tryVariantPrefixOverlay,
+  type BaseRef,
+  type VariantPrefixReading,
+  type PatchRevision,
   resolveAvailableSparsePatchGraph,
   tryWorkingVariantReading,
   sparseStoreFromPacked,
   variantPrefixSets,
   type SparsePatchStore,
-  bundleForRevision,
   candidateRevision,
   emptyPatch,
-  resolveVariantBundle,
+  resolveSparseVariantBundle,
   type PatchContent,
   type NodeId,
   type SemanticOperation,
@@ -116,14 +118,27 @@ export function variantLayerFixture(remove = false) {
     },
   };
   const current = candidateRevision("patch-source", updated);
-  const contents = new Map([base, variant, current].map((revision) => [revision.ref.digest, revision]));
-  return {
-    base,
-    variant,
-    current,
-    sourceBundle: bundleForRevision(current.ref, contents),
-    variantBundle: bundleForRevision(variant.ref, contents),
-  };
+  return { base, variant, current };
+}
+
+export function readVariant({ base, variant, current }: ReturnType<typeof variantLayerFixture>, version: string) {
+  const store = sparseStoreFromPacked([base, variant, current].map(packPatchContent));
+  return resolveSparseVariantBundle({ terminal: current.ref, store }, { terminal: variant.ref, store }, version);
+}
+
+export async function readReadyPrefix(
+  notebook: PatchRevision,
+  store: SparsePatchStore,
+  prefixes: readonly (VariantPrefixReading | undefined)[],
+  available?: readonly BaseRef[],
+) {
+  const original = { bases: available ?? notebook.bases };
+  for (const prefix of prefixes.toReversed()) {
+    if (!prefix) continue;
+    const reading = await tryVariantPrefixOverlay(notebook.ref, store, original, prefix, available);
+    if (reading) return reading;
+  }
+  throw new Error("No readable prefix");
 }
 
 /** A Notebook over the newer source reads the rebased variant through stored prefix sets, with
@@ -149,7 +164,7 @@ async function prefixReading(ready: number, remove: boolean) {
     getManifest: (d) => whole.getManifest(d),
     getChunk: async (d, owner) => (owner === notebook.ref.digest ? whole.getChunk(d, owner) : undefined),
   };
-  const reading = await resolveVariantPrefixOverlay(notebook.ref, own, prefixes);
+  const reading = await readReadyPrefix(notebook, own, prefixes);
   const graph = await readOverlaidGraph(reading.base, reading.overlay);
   const inline = await resolveSparsePatchWithVariants(notebook.ref, whole, [
     {
@@ -291,7 +306,7 @@ async function workingReading(mode: string | undefined, remove: boolean) {
     store: own,
   });
   if (replay && !("overlay" in replay)) throw new Error("expected whole-source overlay");
-  const reading = replay ?? (await resolveVariantPrefixOverlay(notebook.ref, own, [...ready, undefined]));
+  const reading = replay ?? (await readReadyPrefix(notebook, own, ready));
   const graph = await readOverlaidGraph(reading.base, reading.overlay);
   const input = (terminal: typeof current.ref) => ({ terminal, store: whole });
   const inline = await resolveSparsePatchWithVariants(notebook.ref, whole, [
@@ -314,6 +329,6 @@ else if (import.meta.main && process.argv[2] === "narrowing")
 else if (import.meta.main && process.argv[2] === "prefixes")
   console.log(JSON.stringify(await prefixReading(Number(process.argv[3] ?? 2), process.argv[4] === "remove"), null, 2));
 else if (import.meta.main) {
-  const { sourceBundle, variantBundle } = variantLayerFixture(process.argv[3] === "remove");
-  console.log(JSON.stringify(resolveVariantBundle(sourceBundle, variantBundle, process.argv[2] ?? "1.6.0"), null, 2));
+  const fixture = variantLayerFixture(process.argv[3] === "remove");
+  console.log(JSON.stringify(await readVariant(fixture, process.argv[2] ?? "1.6.0"), null, 2));
 }

@@ -22,7 +22,7 @@ import {
   type SemanticDelta,
 } from "./model.js";
 import type { NodeAliases } from "./node-aliases.js";
-import { notebookSelection, resolvePatchBundle, resolvePatchBundleWithVariants } from "./resolve.js";
+import { notebookSelection, resolveBundle, resolvePatchBundle } from "./resolve.js";
 
 export const PERSONAL_PATCH_ID = "patch-personal" as const;
 export class PatchContentError extends Error {}
@@ -98,7 +98,8 @@ export function resolveNotebookRevision(
   aliases: NodeAliases,
 ) {
   const bundle = notebookBundleForRevision(ref, contents);
-  return { bundle, ...resolvePatchBundleWithVariants(bundle, [], undefined, notebookSelection(bundle, aliases)) };
+  const { graph, staleMasks } = resolveBundle(bundle, undefined, notebookSelection(bundle, aliases));
+  return { bundle, graph, staleMasks };
 }
 
 /** Close and digest-verify exact revisions from host-supplied content. Resolution checks the resulting graph. */

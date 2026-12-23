@@ -1,16 +1,16 @@
 import { expect, test } from "bun:test";
-import { variantLayerFixture } from "./variant-layer";
+import { readVariant, variantLayerFixture } from "./variant-layer";
 import { attachmentDigest } from "../../src/digest";
 import {
   provenanceOf,
-  bundleForRevision,
+  packPatchContent,
+  sparseStoreFromPacked,
   candidateRevision,
   declaredPatchLocale,
   patchVariantMetadata,
   emptyPatch,
   materialKey,
-  resolvePatchBundleWithVariant,
-  resolveVariantBundle,
+  resolveSparsePatchWithVariants,
   revisionContent,
 } from "../../src/patch";
 
@@ -20,9 +20,10 @@ for (const [version, remove] of [
   ["2.0.0", false],
   ["1.6.0", true],
 ] as const) {
-  test(`variant first-use replay: source ${version}${remove ? " without Beta" : ""}`, () => {
-    const { base, variant, current, sourceBundle, variantBundle } = variantLayerFixture(remove);
-    const { graph, staleMasks } = resolveVariantBundle(sourceBundle, variantBundle, version);
+  test(`variant first-use replay: source ${version}${remove ? " without Beta" : ""}`, async () => {
+    const fixture = variantLayerFixture(remove);
+    const { base, variant, current } = fixture;
+    const { graph, staleMasks } = await readVariant(fixture, version);
     const layered = version === "1.6.0";
     expect(graph.patchOrder).toEqual(layered ? [current.ref, variant.ref] : [current.ref]);
     expect(graph.terminal).toEqual(layered ? variant.ref : current.ref);
@@ -64,25 +65,23 @@ for (const [version, remove] of [
     }
   });
 }
-test("a read-time variant overlays a Notebook base without replacing its terminal", () => {
-  const { current, sourceBundle, variantBundle } = variantLayerFixture();
+test("a read-time variant overlays a Notebook base without replacing its terminal", async () => {
+  const { base, variant, current } = variantLayerFixture();
   const notebook = candidateRevision("patch-notebook", { ...emptyPatch(), bases: [current.ref] });
-  const contents = new Map(sourceBundle.revisions.map((revision) => [revision.ref.digest, revisionContent(revision)]));
-  contents.set(notebook.ref.digest, revisionContent(notebook));
-  const notebookBundle = bundleForRevision(notebook.ref, contents);
-  const original = structuredClone(notebookBundle);
-
-  const { graph, staleMasks } = resolvePatchBundleWithVariant(notebookBundle, sourceBundle, variantBundle, "1.6.0");
-
-  expect(graph.terminal.identity).toBe(notebook.ref.identity);
-  expect(graph.terminal).not.toEqual(notebook.ref);
+  const packed = [base, variant, current, notebook].map(packPatchContent);
+  const original = structuredClone(packed);
+  const store = sparseStoreFromPacked(packed);
+  const { graph, staleMasks } = await resolveSparsePatchWithVariants(notebook.ref, store, [
+    { source: { terminal: current.ref, store }, variants: [{ terminal: variant.ref, store }], sourceVersion: "1.6.0" },
+  ]);
+  expect(graph.terminal).toEqual(notebook.ref);
   expect(graph.metadataSets.find(({ id }) => id === "metadata-a")?.properties["display:label"]).toBe("甲");
   expect(graph.metadataSets.find(({ id }) => id === "metadata-b")?.properties["display:label"]).toBe("Beta revised");
   expect(graph.materials.find(({ id }) => id === "lesson")?.content.hash).toBe(
     attachmentDigest(new TextEncoder().encode("译文")),
   );
   expect(staleMasks).toHaveLength(1);
-  expect(notebookBundle).toEqual(original);
+  expect(packed).toEqual(original);
 });
 
 test("patch:locale declares a source's language as well as a variant's", () => {
