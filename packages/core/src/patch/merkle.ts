@@ -632,10 +632,6 @@ function* lookupHash(index: Directory, h: string): Walk<List> {
   }
   return [];
 }
-export const lookupPatchDirectory = (index: Directory, key: string, get: Get) =>
-  run(lookupHash(index, patchDirectoryKeyHash(key)), get);
-export const lookupPatchDirectoryAsync = (index: Directory, key: string, get: Get) =>
-  runAsync(lookupHash(index, patchDirectoryKeyHash(key)), get);
 
 function* decode(entry: PackedOperationEntry): Walk<Op> {
   if ("operation" in entry) return entry.operation;
@@ -649,7 +645,6 @@ function* decode(entry: PackedOperationEntry): Walk<Op> {
     throw new Error("incorrect fragmented MetadataSet key hash");
   return op;
 }
-export const decodePackedOperationAsync = (entry: PackedOperationEntry, get: Get) => runAsync(decode(entry), get);
 function* readFragments(ref: ListRef): Walk<unknown> {
   const parts: string[] = [];
   for (const d of yield* expand(ref)) {

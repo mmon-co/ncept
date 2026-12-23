@@ -139,7 +139,6 @@ export async function prepareNotebookReplay(
         { terminal: owner.ref, revisions: [...revisions.values(), owner] },
         undefined,
         undefined,
-        undefined,
         selection,
         [],
         {
