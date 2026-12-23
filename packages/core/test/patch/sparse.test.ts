@@ -25,6 +25,8 @@ import {
   tryWorkingVariantReading,
   variantPrefixSets,
   NO_NODE_ALIASES,
+  materialKey,
+  provenanceOf,
   sparseNotebookSelection,
   sparseStoreFromPacked,
   deriveBaseResolution,
@@ -668,9 +670,12 @@ for (const remove of [false, true])
     const complete = (revision: PatchRevision) => ({ terminal: revision.ref, store: all });
     const expected = await resolveSparseVariantBundle(complete(current), complete(second), "1.6.0");
     expect(await resolveSparseVariantBundle(source, { terminal: second.ref, store }, "1.6.0")).toEqual(expected);
-    expect(await resolveSparseVariantStack(source, variants, "1.6.0")).toEqual(
-      await resolveSparseVariantStack(complete(current), [first, second].map(complete), "1.6.0"),
-    );
+    const stacked = await resolveSparseVariantStack(complete(current), [first, second].map(complete), "1.6.0");
+    // Both layers apply, and the higher one replaces the lower one's translation.
+    expect(stacked.patchOrder).toEqual([current.ref, first.ref, second.ref]);
+    const lesson = materialKey({ playground: "document", id: "lesson" });
+    expect(provenanceOf(stacked.provenance.materials, lesson)?.map(({ patch }) => patch)).toEqual([second.ref]);
+    expect(await resolveSparseVariantStack(source, variants, "1.6.0")).toEqual(stacked);
     const layers = [{ source, variants, sourceVersion: "1.6.0" }];
     const completeLayers = [
       { source: complete(current), variants: [first, second].map(complete), sourceVersion: "1.6.0" },
@@ -682,13 +687,15 @@ for (const remove of [false, true])
       [current, other].map(complete),
       completeLayers,
     );
+    expect(full.patchOrder).toEqual([current.ref, first.ref, second.ref, other.ref, notebook.ref]);
     const layered = await resolveSparsePatchWithVariants(notebook.ref, store, layers);
     expect(layered.graph).toEqual(full);
     expect(layered.staleMasks).toEqual([...expected.staleMasks, ...expected.staleMasks]);
     expect(await resolveAvailableSparsePatchGraph(notebook.ref, store, allBases, layers)).toEqual(full);
-    expect(await resolveAvailableSparsePatchGraph(notebook.ref, store, [source], layers)).toEqual(
-      await resolveAvailableSparsePatchGraph(notebook.ref, all, [complete(current)], completeLayers),
-    );
+    const partial = await resolveAvailableSparsePatchGraph(notebook.ref, all, [complete(current)], completeLayers);
+    expect(partial.patchOrder).toEqual([current.ref, first.ref, second.ref]);
+    expect(partial.nodes.map(({ id }) => id)).not.toContain("node-own");
+    expect(await resolveAvailableSparsePatchGraph(notebook.ref, store, [source], layers)).toEqual(partial);
 
     // Stored prefix sets: derived with whole authority, read with only the Notebook's own chunks.
     const exact = rev(
