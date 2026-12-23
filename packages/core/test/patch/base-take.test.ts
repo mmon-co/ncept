@@ -16,7 +16,7 @@ import {
   type BaseTake,
 } from "../../src/patch";
 import { migrateTheoryPatchClosure } from "../../src/theory/migrations";
-import { resolveVariantBundle, type BaseQuery } from "../../src/patch";
+import { resolveSparseVariantBundle, type BaseQuery } from "../../src/patch";
 const metadata = { properties: {}, citations: [] };
 const rev = (identity: BaseRef["identity"], bases: readonly BaseRef[], operations: readonly SemanticOperation[] = []) =>
   candidateRevision(identity, { metadata, bases, delta: { operations } });
@@ -212,7 +212,7 @@ test("shaken paths retain transitive Material targets, including zero-Node edits
   expect(graph(rev("patch-book", [root.ref, b.ref]), root, b).materials).toHaveLength(6);
 });
 
-test("variant rebase and Theory migration relink identity without changing take", () => {
+test("variant rebase and Theory migration relink identity without changing take", async () => {
   for (const take of ["needed", { kind: "only", nodes: ["node-p"] }] as const) {
     const variant = candidateRevision("patch-v", {
       metadata: { properties: { "patch:variant-of": "patch-a@^1.0.0" }, citations: [] },
@@ -223,7 +223,12 @@ test("variant rebase and Theory migration relink identity without changing take"
     });
     const next = rev("patch-a", [], [...base.delta.operations, node("node-extra")]);
     const bundle = { terminal: variant.ref, revisions: [variant, base] };
-    const layered = resolveVariantBundle({ terminal: next.ref, revisions: [next] }, bundle, "1.1.0");
+    const store = sparseStoreFromPacked([base, next, variant].map(packPatchContent));
+    const layered = await resolveSparseVariantBundle(
+      { terminal: next.ref, store },
+      { terminal: variant.ref, store },
+      "1.1.0",
+    );
     expect(layered.graph.nodes).toEqual(graph(variant, base).nodes);
     expect(layered.graph.patchOrder).toContainEqual(next.ref);
     const migrated = migrateTheoryPatchClosure(

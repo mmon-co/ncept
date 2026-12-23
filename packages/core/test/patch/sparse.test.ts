@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { variantLayerFixture } from "./variant-layer";
+import { readReadyPrefix, variantLayerFixture } from "./variant-layer";
 import {
   candidateRevision,
   contentDigest,
@@ -20,12 +20,8 @@ import {
   resolveSparseVariantStack,
   resolveSparsePatchWithVariants,
   resolveAvailableSparsePatchGraph,
-  resolveAvailablePatchGraph,
-  resolveVariantBundle,
-  resolveVariantStack,
   deriveVariantPrefix,
   readOverlaidGraph,
-  resolveVariantPrefixOverlay,
   tryWorkingVariantReading,
   variantPrefixSets,
   NO_NODE_ALIASES,
@@ -509,9 +505,9 @@ test("capture and exact mask lookups leave excluded siblings on a shared metadat
         resolvePatchBundle({ terminal: v.terminal, revisions: [variant, a] }),
       );
       expect(await resolveSparseVariantBundle({ terminal: next.ref, store }, v, "1.0.1")).toEqual(
-        resolveVariantBundle(
-          { terminal: next.ref, revisions: [next] },
-          { terminal: v.terminal, revisions: [variant, a] },
+        await resolveSparseVariantBundle(
+          { terminal: next.ref, store: all },
+          { terminal: variant.ref, store: all },
           "1.0.1",
         ),
       );
@@ -628,7 +624,7 @@ test("sparse translation plans under two human layers with the untaken base page
 });
 
 for (const remove of [false, true])
-  test(`sparse variant rebasing and available-layer reads match dense resolution${remove ? " after Node removal" : ""}`, async () => {
+  test(`sparse variant rebasing and available-layer reads match whole-store reads${remove ? " after Node removal" : ""}`, async () => {
     const fixture = variantLayerFixture(remove);
     const withUnused = (source: PatchRevision) =>
       rev(
@@ -669,25 +665,29 @@ for (const remove of [false, true])
     };
     const source = { terminal: current.ref, store };
     const variants = [first, second].map(({ ref }) => ({ terminal: ref, store }));
-    const sourceBundle = { terminal: current.ref, revisions: [current] };
-    const variantBundles = [first, second].map((variant) => ({ terminal: variant.ref, revisions: [base, variant] }));
-    const secondBundle = { terminal: second.ref, revisions: [base, second] };
-    const expected = resolveVariantBundle(sourceBundle, secondBundle, "1.6.0");
+    const complete = (revision: PatchRevision) => ({ terminal: revision.ref, store: all });
+    const expected = await resolveSparseVariantBundle(complete(current), complete(second), "1.6.0");
     expect(await resolveSparseVariantBundle(source, { terminal: second.ref, store }, "1.6.0")).toEqual(expected);
     expect(await resolveSparseVariantStack(source, variants, "1.6.0")).toEqual(
-      resolveVariantStack(sourceBundle, variantBundles, "1.6.0"),
+      await resolveSparseVariantStack(complete(current), [first, second].map(complete), "1.6.0"),
     );
     const layers = [{ source, variants, sourceVersion: "1.6.0" }];
-    const denseLayers = [{ source: sourceBundle, variants: variantBundles, sourceVersion: "1.6.0" }];
+    const completeLayers = [
+      { source: complete(current), variants: [first, second].map(complete), sourceVersion: "1.6.0" },
+    ];
     const allBases = [source, { terminal: other.ref, store }];
-    const allDense = [sourceBundle, { terminal: other.ref, revisions: [other] }];
-    const full = resolveAvailablePatchGraph(notebook, allDense, denseLayers);
+    const full = await resolveAvailableSparsePatchGraph(
+      notebook.ref,
+      all,
+      [current, other].map(complete),
+      completeLayers,
+    );
     const layered = await resolveSparsePatchWithVariants(notebook.ref, store, layers);
     expect(layered.graph).toEqual(full);
     expect(layered.staleMasks).toEqual([...expected.staleMasks, ...expected.staleMasks]);
     expect(await resolveAvailableSparsePatchGraph(notebook.ref, store, allBases, layers)).toEqual(full);
     expect(await resolveAvailableSparsePatchGraph(notebook.ref, store, [source], layers)).toEqual(
-      resolveAvailablePatchGraph(notebook, [sourceBundle], denseLayers),
+      await resolveAvailableSparsePatchGraph(notebook.ref, all, [complete(current)], completeLayers),
     );
 
     // Stored prefix sets: derived with whole authority, read with only the Notebook's own chunks.
@@ -749,7 +749,7 @@ for (const remove of [false, true])
         getManifest: (d) => whole.getManifest(d),
         getChunk: (d, owner) => (owner === terminal.ref.digest ? whole.getChunk(d, owner) : Promise.resolve(undefined)),
       };
-      const { base, overlay } = await resolveVariantPrefixOverlay(terminal.ref, own, prefixes, available);
+      const { base, overlay } = await readReadyPrefix(terminal, own, prefixes, available);
       return readOverlaidGraph(base, overlay);
     }
     const inline = (variants: Layers) =>
@@ -1295,7 +1295,7 @@ for (const remove of [false, true])
             return { base: { summary: s.summary, page: async (index: string) => p.get(index) } };
           }),
         );
-        const fallback = await resolveVariantPrefixOverlay(notebook.ref, onlyOwn, ready, available);
+        const fallback = await readReadyPrefix(notebook, onlyOwn, ready, available);
         expect(expected.patchOrder).not.toContainEqual(top.ref);
         expect(await readOverlaidGraph(fallback.base, fallback.overlay)).toEqual(expected);
       }

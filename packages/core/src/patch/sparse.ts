@@ -732,7 +732,6 @@ async function resolve(
       const draft = resolveBundleUncached(
         { terminal, revisions: revisionsList },
         options.availablePlaygrounds,
-        undefined,
         options.roots,
         options.selection,
         rootDemand,
